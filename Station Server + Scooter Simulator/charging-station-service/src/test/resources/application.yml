@@ -7,13 +7,20 @@ station:
   lat: 45.7538
   lon: 21.2257
 
+fleet:
+  kafka:
+    topics:
+      scooter-telemetry: scooter-telemetry-topic
+      ride-lifecycle: ride-lifecycle-events
+      station-handover: station-handover-events
+
 spring:
   datasource:
     url: jdbc:sqlite:./target/test_station.db?journal_mode=WAL&busy_timeout=5000
     driver-class-name: org.sqlite.JDBC
-    hikari:
-      maximum-pool-size: 10
-      connection-timeout: 10000
+  hikari:
+    maximum-pool-size: 10
+    connection-timeout: 10000
   jpa:
     database-platform: org.hibernate.community.dialect.SQLiteDialect
     hibernate:

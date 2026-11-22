@@ -4,10 +4,6 @@ import com.fleet.station.domain.ActiveRide;
 import com.fleet.station.domain.RideStatus;
 import com.fleet.station.domain.RoutePoint;
 import com.fleet.station.dto.TelemetryEventDto;
-import com.fleet.station.dto.TelemetryIngestResponse;
-import com.fleet.station.dto.TelemetryRequest;
-import com.fleet.station.exception.BadRequestException;
-import com.fleet.station.exception.ResourceNotFoundException;
 import com.fleet.station.repository.ActiveRideRepository;
 import com.fleet.station.repository.LocalInventoryRepository;
 import com.fleet.station.repository.RoutePointRepository;
@@ -31,66 +27,54 @@ public class TelemetryService {
     private final SseHubService sseHubService;
 
     @Transactional
-    public TelemetryIngestResponse ingestTelemetry(TelemetryRequest request) {
-        String targetRideId = request.getRideId();
+    public Optional<RoutePoint> processTelemetry(String scooterId, double lat, double lon, double speedKmh, int batteryLevel, Instant timestamp) {
+        // 1. Identify if this station manages an active ride for this scooter
+        Optional<ActiveRide> activeRideOpt = activeRideRepository.findByScooterIdAndStatusIn(
+                scooterId,
+                List.of(RideStatus.MOVING, RideStatus.PAUSED, RideStatus.RESERVED)
+        );
 
-        // 1. Resolve active ride if rideId not explicitly provided
-        if (targetRideId == null || targetRideId.isBlank()) {
-            Optional<ActiveRide> activeRideOpt = activeRideRepository.findByScooterIdAndStatusIn(
-                    request.getScooterId(),
-                    List.of(RideStatus.MOVING, RideStatus.PAUSED, RideStatus.RESERVED)
-            );
-            if (activeRideOpt.isPresent()) {
-                targetRideId = activeRideOpt.get().getRideId();
-            } else {
-                throw new BadRequestException("No active ride found for scooter: " + request.getScooterId());
-            }
-        } else {
-            if (!activeRideRepository.existsById(targetRideId)) {
-                throw new ResourceNotFoundException("Active ride not found with ID: " + targetRideId);
-            }
+        if (activeRideOpt.isEmpty()) {
+            log.trace("Scooter {} telemetry ignored: no active ride on this station", scooterId);
+            return Optional.empty();
         }
 
-        // 2. Persist route point
-        Instant timestamp = request.getTimestamp() != null ? request.getTimestamp() : Instant.now();
+        ActiveRide activeRide = activeRideOpt.get();
+        String targetRideId = activeRide.getRideId();
+        Instant recordTimestamp = timestamp != null ? timestamp : Instant.now();
+
+        // 2. Persist route point in edge SQLite
         RoutePoint point = RoutePoint.builder()
                 .rideId(targetRideId)
-                .timestamp(timestamp)
-                .lat(request.getLat())
-                .lon(request.getLon())
-                .speedKmh(request.getSpeedKmh() != null ? request.getSpeedKmh() : 0.0)
-                .batteryLevel(request.getBatteryLevel() != null ? request.getBatteryLevel() : 100)
+                .timestamp(recordTimestamp)
+                .lat(lat)
+                .lon(lon)
+                .speedKmh(speedKmh)
+                .batteryLevel(batteryLevel)
                 .build();
 
         RoutePoint saved = routePointRepository.save(point);
 
-        // 3. Update local inventory if scooter is managed locally
-        localInventoryRepository.findById(request.getScooterId()).ifPresent(scooter -> {
-            if (request.getBatteryLevel() != null) {
-                scooter.setBatteryLevel(request.getBatteryLevel());
-            }
-            scooter.setLastUpdated(timestamp);
-            localInventoryRepository.save(scooter);
+        // 3. Update local inventory if scooter is tracked locally
+        localInventoryRepository.findById(scooterId).ifPresent(inventory -> {
+            inventory.setBatteryLevel(batteryLevel);
+            inventory.setLastUpdated(recordTimestamp);
+            localInventoryRepository.save(inventory);
         });
 
         // 4. Forward live event to SSE subscribers
         TelemetryEventDto sseDto = TelemetryEventDto.builder()
                 .rideId(targetRideId)
-                .scooterId(request.getScooterId())
-                .lat(request.getLat())
-                .lon(request.getLon())
-                .speed(request.getSpeedKmh())
-                .batteryLevel(request.getBatteryLevel())
-                .timestamp(timestamp)
+                .scooterId(scooterId)
+                .lat(lat)
+                .lon(lon)
+                .speed(speedKmh)
+                .batteryLevel(batteryLevel)
+                .timestamp(recordTimestamp)
                 .build();
 
         sseHubService.broadcastTelemetry(targetRideId, sseDto);
 
-        return TelemetryIngestResponse.builder()
-                .status("INGESTED")
-                .rideId(targetRideId)
-                .scooterId(request.getScooterId())
-                .pointId(saved.getId())
-                .build();
+        return Optional.of(saved);
     }
 }

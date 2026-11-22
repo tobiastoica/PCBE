@@ -7,6 +7,13 @@ station:
   lat: ${STATION_LAT:45.7538}
   lon: ${STATION_LON:21.2257}
 
+fleet:
+  kafka:
+    topics:
+      scooter-telemetry: ${KAFKA_TOPIC_TELEMETRY:scooter-telemetry-topic}
+      ride-lifecycle: ${KAFKA_TOPIC_LIFECYCLE:ride-lifecycle-events}
+      station-handover: ${KAFKA_TOPIC_HANDOVER:station-handover-events}
+
 spring:
   application:
     name: charging-station-service
@@ -20,6 +27,14 @@ spring:
     show-sql: false
   kafka:
     bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: ${station.id}-telemetry-group
+      auto-offset-reset: latest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
 
 gemini:
   api-key: ${GEMINI_API_KEY:}

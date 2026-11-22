@@ -1,18 +1,16 @@
 package com.fleet.station;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fleet.station.domain.ActiveRide;
 import com.fleet.station.domain.InventoryStatus;
 import com.fleet.station.domain.LocalInventory;
 import com.fleet.station.domain.RideStatus;
 import com.fleet.station.domain.RoutePoint;
-import com.fleet.station.dto.TelemetryIngestResponse;
-import com.fleet.station.dto.TelemetryRequest;
-import com.fleet.station.exception.BadRequestException;
+import com.fleet.station.kafka.ScooterTelemetryConsumer;
 import com.fleet.station.repository.ActiveRideRepository;
 import com.fleet.station.repository.LocalInventoryRepository;
 import com.fleet.station.repository.RoutePointRepository;
 import com.fleet.station.service.SseHubService;
-import com.fleet.station.service.TelemetryService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -23,16 +21,16 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SpringBootTest
 public class Stage4TelemetryAndSseTest {
 
     @Autowired
-    private TelemetryService telemetryService;
+    private ScooterTelemetryConsumer scooterTelemetryConsumer;
 
     @Autowired
     private SseHubService sseHubService;
@@ -45,6 +43,9 @@ public class Stage4TelemetryAndSseTest {
 
     @Autowired
     private RoutePointRepository routePointRepository;
+
+    @Autowired
+    private ObjectMapper objectMapper;
 
     private static final String TEST_RIDE_ID = "rd_test_stage4_01";
     private static final String TEST_SCOOTER_ID = "sc_test_stage4_01";
@@ -76,26 +77,24 @@ public class Stage4TelemetryAndSseTest {
     }
 
     @Test
-    @DisplayName("Stage 4 - Ingest 10 telemetry points and verify route persistence")
-    void testTelemetryIngestionAndPersistence() {
+    @DisplayName("Stage 4 - Ingest 10 Kafka telemetry records and verify SQLite persistence")
+    void testKafkaTelemetryIngestionAndPersistence() throws Exception {
         double baseLat = 45.7500;
         double baseLon = 21.2200;
 
         for (int i = 0; i < 10; i++) {
-            TelemetryRequest req = TelemetryRequest.builder()
-                    .rideId(TEST_RIDE_ID)
-                    .scooterId(TEST_SCOOTER_ID)
-                    .lat(baseLat + (i * 0.0001))
-                    .lon(baseLon + (i * 0.0001))
-                    .speedKmh(15.0 + i)
-                    .batteryLevel(95 - i)
-                    .timestamp(Instant.now().plusSeconds(i * 3))
-                    .build();
+            Map<String, Object> payload = Map.of(
+                    "scooterId", TEST_SCOOTER_ID,
+                    "latitude", baseLat + (i * 0.0001),
+                    "longitude", baseLon + (i * 0.0001),
+                    "speedKmh", 15.0 + i,
+                    "batteryLevel", 95 - i,
+                    "status", "MOVING",
+                    "timestamp", Instant.now().plusSeconds(i * 3).toString()
+            );
 
-            TelemetryIngestResponse response = telemetryService.ingestTelemetry(req);
-            assertThat(response).isNotNull();
-            assertThat(response.getStatus()).isEqualTo("INGESTED");
-            assertThat(response.getPointId()).isNotNull();
+            String jsonMessage = objectMapper.writeValueAsString(payload);
+            scooterTelemetryConsumer.consumeTelemetry(jsonMessage);
         }
 
         List<RoutePoint> recorded = routePointRepository.findByRideIdOrderByTimestampAsc(TEST_RIDE_ID);
@@ -108,8 +107,26 @@ public class Stage4TelemetryAndSseTest {
     }
 
     @Test
-    @DisplayName("Stage 4 - SSE Hub delivers telemetry to active listener")
-    void testSseEmitterDispatchesCoordinates() {
+    @DisplayName("Stage 4 - Telemetry for scooter not managed by this station is ignored")
+    void testKafkaTelemetryForUnmanagedScooterIgnored() throws Exception {
+        Map<String, Object> foreignPayload = Map.of(
+                "scooterId", "sc_foreign_station_999",
+                "latitude", 45.7600,
+                "longitude", 21.2300,
+                "speedKmh", 20.0,
+                "batteryLevel", 80,
+                "status", "MOVING"
+        );
+
+        String json = objectMapper.writeValueAsString(foreignPayload);
+        scooterTelemetryConsumer.consumeTelemetry(json);
+
+        assertThat(routePointRepository.count()).isEqualTo(0);
+    }
+
+    @Test
+    @DisplayName("Stage 4 - SSE Hub delivers Kafka-ingested telemetry to active client")
+    void testSseEmitterDispatchesCoordinatesFromKafka() throws Exception {
         AtomicBoolean receivedData = new AtomicBoolean(false);
 
         SseEmitter mockEmitter = new SseEmitter(10_000L) {
@@ -122,15 +139,16 @@ public class Stage4TelemetryAndSseTest {
         sseHubService.registerEmitter(TEST_RIDE_ID, mockEmitter);
         assertThat(sseHubService.getActiveSubscriberCount(TEST_RIDE_ID)).isGreaterThanOrEqualTo(1);
 
-        TelemetryRequest req = TelemetryRequest.builder()
-                .scooterId(TEST_SCOOTER_ID)
-                .lat(45.7538)
-                .lon(21.2260)
-                .speedKmh(18.5)
-                .batteryLevel(90)
-                .build();
+        Map<String, Object> payload = Map.of(
+                "scooterId", TEST_SCOOTER_ID,
+                "latitude", 45.7538,
+                "longitude", 21.2260,
+                "speedKmh", 18.5,
+                "batteryLevel", 90,
+                "status", "MOVING"
+        );
 
-        telemetryService.ingestTelemetry(req);
+        scooterTelemetryConsumer.consumeTelemetry(objectMapper.writeValueAsString(payload));
 
         assertThat(receivedData.get()).isTrue();
         sseHubService.removeEmitter(TEST_RIDE_ID, mockEmitter);
@@ -146,19 +164,5 @@ public class Stage4TelemetryAndSseTest {
         sseHubService.removeEmitter(TEST_RIDE_ID, emitter);
         int finalCount = sseHubService.getActiveSubscriberCount(TEST_RIDE_ID);
         assertThat(finalCount).isEqualTo(initialCount - 1);
-    }
-
-    @Test
-    @DisplayName("Stage 4 - Ingest without active ride throws BadRequestException")
-    void testTelemetryWithoutActiveRideThrowsBadRequest() {
-        TelemetryRequest req = TelemetryRequest.builder()
-                .scooterId("sc_unknown_999")
-                .lat(45.0)
-                .lon(21.0)
-                .build();
-
-        assertThatThrownBy(() -> telemetryService.ingestTelemetry(req))
-                .isInstanceOf(BadRequestException.class)
-                .hasMessageContaining("No active ride found");
     }
 }

@@ -59,14 +59,14 @@ Station Server + Scooter Simulator/
                                            |
                                            v
 +-----------------------------------------------------------------------------------------+
-| STAGE 4: Station Edge - 3s Telemetry Ingestion & Real-Time SSE Hub                      |
-| -> POST /telemetry, SseEmitter dispatching live GPS and completion events               |
+| STAGE 4: Station Edge - Kafka Telemetry Ingestion & Real-Time SSE Hub                   |
+| -> Kafka scooter-telemetry-topic Consumer, SQLite route points, SseEmitter dispatch     |
 +-----------------------------------------------------------------------------------------+
                                            |
                                            v
 +-----------------------------------------------------------------------------------------+
 | STAGE 5: Scooter Simulator - Virtual Threads & 2-Corner Grid Routing                    |
-| -> 1 Thread per Scooter, 50/50 Trip Decision, Manhattan Grid Math, Telemetry Emitter   |
+| -> 1 Thread per Scooter, 50/50 Trip Decision, Manhattan Grid Math, Kafka Producer       |
 +-----------------------------------------------------------------------------------------+
                                            |
                                            v
@@ -157,22 +157,26 @@ Implement the user-facing REST control API, fare calculation engine, and backgro
 
 ---
 
-### Stage 4: Station Edge - 3s Telemetry Ingestion & Real-Time SSE Hub
+### Stage 4: Station Edge - Kafka Telemetry Ingestion & Real-Time SSE Hub
 
 #### Goal
-Implement high-frequency GPS telemetry ingestion and live client streaming over Server-Sent Events (SSE).
+Implement high-frequency GPS telemetry ingestion from Kafka topic `scooter-telemetry-topic` and live client streaming over Server-Sent Events (SSE).
 
 #### Deliverables
-* `TelemetryController`:
-  * `POST /api/v1/scooter/telemetry`: Ingests `{scooterId, lat, lon, speedKmh, batteryLevel}`, writes to `RoutePointRepository`, forwards to SSE Hub.
+* `ScooterTelemetryConsumer`:
+  * Listens to Kafka topic `scooter-telemetry-topic` (consumer group `${station.id}-telemetry-group`).
+  * Ingests `{scooterId, latitude, longitude, speedKmh, batteryLevel, status, timestamp}`.
+  * If the scooter has an active ride on this station (`MOVING` or `PAUSED`), writes to SQLite `RoutePointRepository`, updates `LocalInventory`, and forwards to SSE Hub.
+  * If unmanaged by this station, ignores the record.
 * `SseHubService`:
   * Manages active `SseEmitter` instances mapped by `rideId`.
   * Handles client reconnects, heartbeats, and timeouts.
 * `GET /api/v1/rides/{rideId}/stream`: Produces `text/event-stream`. Streams live coordinates to the user.
 
 #### Test Suite 4 (`Stage4TelemetryAndSseTest`)
-* `testTelemetryIngestionAndPersistence()`: Ingests 10 telemetry points; asserts they are saved in SQLite `route_points`.
-* `testSseEmitterDispatchesCoordinates()`: Connects a mock SSE client to `/rides/{id}/stream`; posts telemetry; asserts client receives formatted `event: telemetry` payload.
+* `testKafkaTelemetryIngestionAndPersistence()`: Ingests 10 telemetry Kafka records; asserts they are saved in SQLite `route_points`.
+* `testKafkaTelemetryForUnmanagedScooterIgnored()`: Asserts records for scooters not managed locally are safely ignored.
+* `testSseEmitterDispatchesCoordinatesFromKafka()`: Connects a mock SSE client to `/rides/{id}/stream`; ingests Kafka telemetry; asserts client receives formatted `event: telemetry` payload.
 * `testSseClientDisconnectGracefulCleanup()`: Asserts dead emitter memory is cleaned up when a client disconnects.
 * **Regression Check:** Rerun Stages 1, 2, and 3 test suites.
 
@@ -181,7 +185,7 @@ Implement high-frequency GPS telemetry ingestion and live client streaming over 
 ### Stage 5: Scooter Simulator - Virtual Threads & 2-Corner Grid Routing
 
 #### Goal
-Implement the autonomous fleet simulator using Java 21 Virtual Threads and realistic urban grid navigation.
+Implement the autonomous fleet simulator using Java 21 Virtual Threads, realistic urban grid navigation, and Kafka telemetry publishing.
 
 #### Deliverables
 * `VirtualThreadManager`: Manages one virtual thread per scooter (`Thread.ofVirtual().start(...)`).
@@ -193,11 +197,11 @@ Implement the autonomous fleet simulator using Java 21 Virtual Threads and reali
   * 50% coin flip on start:
     * **50% Docking Trip:** Targets Station B coordinates.
     * **50% Street Trip:** Targets random coordinate $\approx 500\text{m}$ away.
-* `TelemetryDispatcher`: Sends HTTP `POST /api/v1/scooter/telemetry` to `assignedStationUrl` every 3 seconds.
+* `ScooterTelemetryProducer`: Publishes 3-second GPS telemetry JSON to Kafka topic `scooter-telemetry-topic` with key = `scooterId`.
 * `SimulatorController` Endpoints:
   * `POST /api/v1/scooter/{id}/unlock`: Initiates 3s thread loop for that scooter.
   * `POST /api/v1/scooter/{id}/pause`: Freezes movement.
-  * `POST /api/v1/scooter/{id}/reassign`: Updates `assignedStationUrl`.
+  * `POST /api/v1/scooter/{id}/reassign`: Updates target destination or assigned station metadata.
   * `GET /api/v1/scooter/{id}/status`: Returns current coordinates, battery, and state.
 
 #### Test Suite 5 (`Stage5SimulatorMovementTest`)
@@ -297,7 +301,7 @@ Package services into production Docker containers, orchestrate with Docker Comp
 | **1** | Build & Skeletons | `Stage1ScaffoldingTest` | None | COMPLETED |
 | **2** | SQLite Persistence & WAL | `Stage2DatabaseTest` | Stage 1 | COMPLETED |
 | **3** | Ride Lifecycle & Timers | `Stage3RideLifecycleTest` | Stages 1, 2 | COMPLETED |
-| **4** | Telemetry & SSE Streaming | `Stage4TelemetryAndSseTest` | Stages 1, 2, 3 | COMPLETED |
+| **4** | Kafka Telemetry & SSE Streaming | `Stage4TelemetryAndSseTest` | Stages 1, 2, 3 | COMPLETED |
 | **5** | Virtual Threads & Grid Movement| `Stage5SimulatorMovementTest`| Stages 1, 2, 3, 4 | PENDING |
 | **6** | Gemini Vision AI Inspection | `Stage6GeminiVisionTest` | Stages 1, 2, 3, 4, 5 | PENDING |
 | **7** | Kafka Handover Choreography | `Stage7KafkaHandoverTest` | Stages 1, 2, 3, 4, 5, 6 | PENDING |
