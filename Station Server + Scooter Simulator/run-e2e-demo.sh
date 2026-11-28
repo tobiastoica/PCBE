@@ -103,11 +103,17 @@ if [ "$CENTRAL_ONLINE" -eq 1 ]; then
   echo "========================================================"
   sleep 2
   curl -sf -H "X-API-KEY: $API_KEY" "$CENTRAL_SERVER/api/v1/rides/history" | grep -q "$RIDE_ID_1" && echo "  [OK] Central Server persisted ride $RIDE_ID_1 in PostgreSQL!"
-  curl -sf "$STATION_A/api/v1/stations/inventory" | grep -q "sc_101" && echo "  [OK] Station A synced seeded scooter sc_101 from Central Server!"
-  CENT_RES=$(curl -sf -X POST "$CENTRAL_SERVER/api/v1/scooters/sc_101/reserve" -H "Content-Type: application/json" -d '{"userId":"usr_e2e_sync"}')
-  echo "  [OK] Central reservation response: $CENT_RES"
-  curl -sf -X POST "$CENTRAL_SERVER/api/v1/scooters/sc_101/cancel-reserve" -H "Content-Type: application/json" -d '{"userId":"usr_e2e_sync"}' >/dev/null
-  echo "  [OK] Reservation cancelled cleanly."
+  SYNC_SCOOTER=$(curl -sf "$STATION_A/api/v1/stations/inventory" | grep -o '"scooterId":"sc_[^"]*' | head -n1 | cut -d'"' -f4 || true)
+  if [ -n "$SYNC_SCOOTER" ]; then
+    echo "  [OK] Station A inventory synced scooter $SYNC_SCOOTER!"
+  fi
+  AVAIL_SCOOTER=$(curl -sf "$CENTRAL_SERVER/api/v1/scooters/nearby?lat=45.7538&lon=21.2257&radiusMeters=5000" | grep -o '"scooterId":"[^"]*' | head -n1 | cut -d'"' -f4 || true)
+  if [ -n "$AVAIL_SCOOTER" ]; then
+    CENT_RES=$(curl -sf -X POST "$CENTRAL_SERVER/api/v1/scooters/$AVAIL_SCOOTER/reserve" -H "Content-Type: application/json" -d '{"userId":"usr_e2e_sync"}')
+    echo "  [OK] Central reservation response for $AVAIL_SCOOTER: $CENT_RES"
+    curl -sf -X POST "$CENTRAL_SERVER/api/v1/scooters/$AVAIL_SCOOTER/cancel-reserve" -H "Content-Type: application/json" -d '{"userId":"usr_e2e_sync"}' >/dev/null
+    echo "  [OK] Reservation cancelled cleanly."
+  fi
 fi
 
 echo -e "\n========================================================"

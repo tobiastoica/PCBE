@@ -11,8 +11,10 @@ import org.slf4j.LoggerFactory;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
@@ -35,6 +37,7 @@ public class FleetCommandService {
     private final GeoSpatialService geoSpatialService;
     private final DockerStationManager dockerStationManager;
     private final FleetEventProducer fleetEventProducer;
+    private final TransactionTemplate transactionTemplate;
     private final RestClient restClient;
 
     public FleetCommandService(ScooterRepository scooterRepository,
@@ -42,13 +45,15 @@ public class FleetCommandService {
                                RideRepository rideRepository,
                                GeoSpatialService geoSpatialService,
                                DockerStationManager dockerStationManager,
-                               FleetEventProducer fleetEventProducer) {
+                               FleetEventProducer fleetEventProducer,
+                               TransactionTemplate transactionTemplate) {
         this.scooterRepository = scooterRepository;
         this.stationRepository = stationRepository;
         this.rideRepository = rideRepository;
         this.geoSpatialService = geoSpatialService;
         this.dockerStationManager = dockerStationManager;
         this.fleetEventProducer = fleetEventProducer;
+        this.transactionTemplate = transactionTemplate;
 
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
         requestFactory.setConnectTimeout(1500);
@@ -264,9 +269,9 @@ public class FleetCommandService {
 
     /**
      * Reserves and locks a scooter for a user for up to 60 minutes.
-     * Forwards the reservation to the managing edge station and updates PostgreSQL + Redis GEO.
+     * Coordinates with the managing edge station without holding a JPA lock across the HTTP call
+     * (preventing optimistic-lock races with concurrent Kafka RIDE_RESERVED updates).
      */
-    @Transactional
     public ScooterReservationDto reserveScooter(String scooterId, String userId) {
         Scooter scooter = scooterRepository.findById(scooterId)
                 .orElseThrow(() -> new IllegalArgumentException("Scooter not found: " + scooterId));
@@ -283,8 +288,16 @@ public class FleetCommandService {
 
         String rideId = forwardStationReserve(stationUrl, scooterId, userId);
 
-        scooter.setCurrentStatus(ScooterStatus.RESERVED);
-        scooterRepository.save(scooter);
+        try {
+            transactionTemplate.executeWithoutResult(status -> scooterRepository.findById(scooterId).ifPresent(fresh -> {
+                if (fresh.getCurrentStatus() == ScooterStatus.AVAILABLE) {
+                    fresh.setCurrentStatus(ScooterStatus.RESERVED);
+                    scooterRepository.save(fresh);
+                }
+            }));
+        } catch (ObjectOptimisticLockingFailureException e) {
+            log.debug("Scooter {} already transitioned concurrently via Kafka during reserve.", scooterId);
+        }
 
         // Remove from Redis stationary geospatial index so other riders cannot see or book it
         geoSpatialService.removeScooter(scooterId);
@@ -310,7 +323,6 @@ public class FleetCommandService {
     /**
      * Cancels an active reservation, notifying the edge station and returning the scooter to AVAILABLE inventory.
      */
-    @Transactional
     public ScooterReservationDto cancelReservation(String scooterId, String userId) {
         Scooter scooter = scooterRepository.findById(scooterId)
                 .orElseThrow(() -> new IllegalArgumentException("Scooter not found: " + scooterId));
@@ -323,9 +335,18 @@ public class FleetCommandService {
 
         if (scooter.getCurrentStatus() == ScooterStatus.RESERVED) {
             forwardStationCancel(stationUrl, scooterId, userId);
-            scooter.setCurrentStatus(ScooterStatus.AVAILABLE);
-            scooterRepository.save(scooter);
-            geoSpatialService.indexScooter(scooter);
+            try {
+                transactionTemplate.executeWithoutResult(status -> scooterRepository.findById(scooterId).ifPresent(fresh -> {
+                    if (fresh.getCurrentStatus() == ScooterStatus.RESERVED) {
+                        fresh.setCurrentStatus(ScooterStatus.AVAILABLE);
+                        scooterRepository.save(fresh);
+                    }
+                    geoSpatialService.indexScooter(fresh);
+                }));
+            } catch (ObjectOptimisticLockingFailureException e) {
+                scooterRepository.findById(scooterId).ifPresent(geoSpatialService::indexScooter);
+                log.debug("Scooter {} already restored concurrently via Kafka during cancel.", scooterId);
+            }
             log.info("Reservation cancelled for scooter {}. Status returned to AVAILABLE and re-indexed in Redis GEO.", scooterId);
         }
 

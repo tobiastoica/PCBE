@@ -204,23 +204,32 @@ Write-Host "     Total Fare:      $($stopRes3.fareCents) cents (includes 500c / 
 
 if ($centralServerOnline) {
     Write-Step "SCENARIO 4: Central <-> Station Unified Sync Verification"
+    $centralStationAScooters = Invoke-RestMethod -Uri "$CentralServerUrl/api/v1/admin/stations/station_a/scooters" -Headers $ApiHeaders -Method Get
     $stationAInv = Invoke-RestMethod -Uri "$StationAUrl/api/v1/stations/inventory" -Method Get
-    $hasSeeded = $stationAInv | Where-Object { $_.scooterId -eq "sc_101" }
-    if ($hasSeeded) {
-        Write-Success "Station A synced seeded scooter sc_101 from Central Server!"
+    $expectedOnA = @($centralStationAScooters | Where-Object { $_.status -eq "AVAILABLE" }).scooterId
+    $syncedMatch = @($expectedOnA | Where-Object { $stationAInv.scooterId -contains $_ })
+    if ($syncedMatch.Count -gt 0) {
+        Write-Success "Station A synced Central-assigned scooters ($($syncedMatch -join ', '))!"
     } else {
         Write-Info "Station A inventory has $($stationAInv.Count) entries."
     }
 
-    Write-Info "4.1 Testing Central-initiated reservation & cancellation on sc_101..."
-    $centralRes = Invoke-RestMethod -Uri "$CentralServerUrl/api/v1/scooters/sc_101/reserve" -Method Post -ContentType "application/json" -Body (@{ userId = "usr_e2e_sync" } | ConvertTo-Json)
-    if ($centralRes.rideId) {
-        Write-Success "Central reservation forwarded to Station A! Edge Ride ID: $($centralRes.rideId)"
+    $nearbyAvailable = Invoke-RestMethod -Uri "$CentralServerUrl/api/v1/scooters/nearby?lat=45.7538&lon=21.2257&radiusMeters=5000" -Method Get
+    $targetScooter = $nearbyAvailable | Where-Object { $_.status -eq "AVAILABLE" } | Select-Object -First 1
+    if ($targetScooter) {
+        $syncScooterId = $targetScooter.scooterId
+        Write-Info "4.1 Testing Central-initiated reservation & cancellation on $syncScooterId (Station: $($targetScooter.stationId))..."
+        $centralRes = Invoke-RestMethod -Uri "$CentralServerUrl/api/v1/scooters/$syncScooterId/reserve" -Method Post -ContentType "application/json" -Body (@{ userId = "usr_e2e_sync" } | ConvertTo-Json)
+        if ($centralRes.rideId) {
+            Write-Success "Central reservation forwarded to $($centralRes.stationId)! Edge Ride ID: $($centralRes.rideId)"
+        } else {
+            Write-Success "Central reservation completed: $($centralRes.reservationStatus)"
+        }
+        $cancelRes = Invoke-RestMethod -Uri "$CentralServerUrl/api/v1/scooters/$syncScooterId/cancel-reserve" -Method Post -ContentType "application/json" -Body (@{ userId = "usr_e2e_sync" } | ConvertTo-Json)
+        Write-Success "Reservation cancelled cleanly: $($cancelRes.reservationStatus)"
     } else {
-        Write-Success "Central reservation completed: $($centralRes.reservationStatus)"
+        Write-Info "No AVAILABLE scooter found within 5km to run reservation test."
     }
-    $cancelRes = Invoke-RestMethod -Uri "$CentralServerUrl/api/v1/scooters/sc_101/cancel-reserve" -Method Post -ContentType "application/json" -Body (@{ userId = "usr_e2e_sync" } | ConvertTo-Json)
-    Write-Success "Reservation cancelled cleanly: $($cancelRes.reservationStatus)"
 }
 
 Write-Step "All End-to-End System Demonstrations Completed Successfully!"
