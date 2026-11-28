@@ -49,12 +49,16 @@ public class FleetEventConsumer {
             String eventType = root.path("eventType").asText(root.path("type").asText(""));
             JsonNode payload = root.has("payload") && !root.path("payload").isNull() ? root.path("payload") : root;
 
-            if ("RIDE_STARTED".equalsIgnoreCase(eventType) || "fleet.ride-started".equalsIgnoreCase(eventType)) {
+            if ("RIDE_RESERVED".equalsIgnoreCase(eventType)) {
+                handleRideReserved(payload);
+            } else if ("RIDE_CANCELLED".equalsIgnoreCase(eventType)) {
+                handleRideCancelled(payload);
+            } else if ("RIDE_STARTED".equalsIgnoreCase(eventType) || "fleet.ride-started".equalsIgnoreCase(eventType)) {
                 handleRideStarted(payload);
             } else if ("RIDE_ENDED".equalsIgnoreCase(eventType) || "fleet.ride-ended".equalsIgnoreCase(eventType)) {
                 handleRideEnded(payload);
             } else {
-                log.warn("Unknown ride lifecycle eventType: {}", eventType);
+                log.debug("Ignored ride lifecycle eventType: {}", eventType);
             }
         } catch (Exception e) {
             log.error("Error processing ride lifecycle event: {}", e.getMessage(), e);
@@ -70,17 +74,24 @@ public class FleetEventConsumer {
             JsonNode payload = root.has("payload") && !root.path("payload").isNull() ? root.path("payload") : root;
 
             String scooterId = payload.path("scooterId").asText();
-            String targetStationId = payload.path("toStationId").asText(
-                    payload.path("targetStationId").asText(payload.path("destinationStationId").asText(""))
+            String targetStationId = firstNonBlank(
+                    payload.path("dockedStationId").asText(null),
+                    payload.path("toStationId").asText(null),
+                    payload.path("targetStationId").asText(null),
+                    payload.path("destinationStationId").asText(null)
             );
 
-            if (scooterId != null && !scooterId.isBlank() && targetStationId != null && !targetStationId.isBlank()) {
-                Optional<Scooter> scooterOpt = scooterRepository.findById(scooterId);
-                Optional<ChargingStation> targetStationOpt = stationRepository.findById(targetStationId);
-
-                if (scooterOpt.isPresent() && targetStationOpt.isPresent()) {
-                    Scooter scooter = scooterOpt.get();
-                    scooter.setAssignedStation(targetStationOpt.get());
+            if (scooterId != null && !scooterId.isBlank() && targetStationId != null) {
+                ChargingStation targetStation = stationRepository.findById(targetStationId).orElse(null);
+                if (targetStation != null) {
+                    Scooter scooter = scooterRepository.findById(scooterId)
+                            .orElseGet(() -> createDynamicScooter(scooterId, targetStation, payload.path("batteryLevel").asInt(85)));
+                    scooter.setAssignedStation(targetStation);
+                    if (payload.has("batteryLevel")) {
+                        scooter.setBatteryLevel(payload.path("batteryLevel").asInt(scooter.getBatteryLevel()));
+                    }
+                    scooter.setCurrentLat(targetStation.getLat());
+                    scooter.setCurrentLon(targetStation.getLon());
                     scooterRepository.save(scooter);
                     geoSpatialService.indexScooter(scooter);
                     log.info("Handover applied: Scooter {} reassigned to Station {}", scooterId, targetStationId);
@@ -112,43 +123,85 @@ public class FleetEventConsumer {
         }
     }
 
+    private void handleRideReserved(JsonNode payload) {
+        String scooterId = payload.path("scooterId").asText();
+        if (scooterId == null || scooterId.isBlank()) return;
+
+        String stationId = payload.path("stationId").asText(null);
+        ChargingStation station = stationId != null ? stationRepository.findById(stationId).orElse(null) : null;
+        Scooter scooter = scooterRepository.findById(scooterId)
+                .orElseGet(() -> createDynamicScooter(scooterId, station, payload.path("batteryLevel").asInt(90)));
+
+        scooter.setCurrentStatus(ScooterStatus.RESERVED);
+        if (station != null && scooter.getAssignedStation() == null) {
+            scooter.setAssignedStation(station);
+        }
+        scooterRepository.save(scooter);
+        geoSpatialService.removeScooter(scooterId);
+        log.info("Reservation synced from station: Scooter {} marked RESERVED and removed from Redis GEO.", scooterId);
+    }
+
+    private void handleRideCancelled(JsonNode payload) {
+        String scooterId = payload.path("scooterId").asText();
+        if (scooterId == null || scooterId.isBlank()) return;
+
+        scooterRepository.findById(scooterId).ifPresent(scooter -> {
+            scooter.setCurrentStatus(ScooterStatus.AVAILABLE);
+            scooterRepository.save(scooter);
+            geoSpatialService.indexScooter(scooter);
+            log.info("Cancellation synced: Scooter {} returned to AVAILABLE and re-indexed into Redis GEO.", scooterId);
+        });
+    }
+
     private void handleRideStarted(JsonNode payload) {
         String rideId = payload.path("rideId").asText();
         String scooterId = payload.path("scooterId").asText();
-        String userId = payload.path("userId").asText();
-        double startLat = payload.path("startLatitude").asDouble();
-        double startLon = payload.path("startLongitude").asDouble();
-        int batteryLevel = payload.path("batteryLevel").asInt(100);
+        String userId = payload.path("userId").asText("usr_rider");
+        String stationId = payload.path("stationId").asText(null);
+        double startLat = payload.path("startLatitude").asDouble(45.7538);
+        double startLon = payload.path("startLongitude").asDouble(21.2257);
 
-        Optional<Scooter> scooterOpt = scooterRepository.findById(scooterId);
-        if (scooterOpt.isPresent()) {
-            Scooter scooter = scooterOpt.get();
-            scooter.setCurrentStatus(ScooterStatus.MOVING);
-            scooter.setBatteryLevel(batteryLevel);
-            scooter.setCurrentLat(startLat);
-            scooter.setCurrentLon(startLon);
-            scooterRepository.save(scooter);
+        ChargingStation station = stationId != null ? stationRepository.findById(stationId).orElse(null) : null;
+        Scooter scooter = scooterRepository.findById(scooterId)
+                .orElseGet(() -> createDynamicScooter(scooterId, station, payload.path("batteryLevel").asInt(95)));
 
-            // Remove from Redis stationary geospatial index
-            geoSpatialService.removeScooter(scooterId);
+        int batteryLevel = payload.has("batteryLevel")
+                ? payload.path("batteryLevel").asInt(scooter.getBatteryLevel())
+                : scooter.getBatteryLevel();
 
-            // Create initial active ride record in PostgreSQL
+        scooter.setCurrentStatus(ScooterStatus.MOVING);
+        scooter.setBatteryLevel(batteryLevel);
+        scooter.setCurrentLat(startLat);
+        scooter.setCurrentLon(startLon);
+        if (station != null) {
+            scooter.setAssignedStation(station);
+        }
+        scooterRepository.save(scooter);
+
+        // Remove from Redis stationary geospatial index
+        geoSpatialService.removeScooter(scooterId);
+
+        // Create or update initial active ride record in PostgreSQL
+        if (!rideRepository.existsById(rideId)) {
             Ride ride = new Ride(rideId, scooterId, userId, Instant.now(), startLat, startLon);
             rideRepository.save(ride);
-
-            log.info("Ride {} started for scooter {}. Scooter marked MOVING and removed from Redis GEO.", rideId, scooterId);
         }
+
+        log.info("Ride {} started for scooter {}. Scooter marked MOVING and removed from Redis GEO.", rideId, scooterId);
     }
 
     private void handleRideEnded(JsonNode payload) {
         String rideId = payload.path("rideId").asText();
         String scooterId = payload.path("scooterId").asText();
-        double endLat = payload.path("endLatitude").asDouble();
-        double endLon = payload.path("endLongitude").asDouble();
+        String userId = payload.path("userId").asText("unknown");
+        double endLat = payload.path("endLatitude").asDouble(45.7538);
+        double endLon = payload.path("endLongitude").asDouble(21.2257);
         int batteryLevel = payload.path("batteryLevel").asInt(80);
         int fareCents = payload.path("fareCents").asInt(0);
-        String dockedStationId = payload.path("destinationStationId").asText(
-                payload.path("dockedStationId").asText(payload.path("stationId").asText(null))
+        String dockedStationId = firstNonBlank(
+                payload.path("destinationStationId").asText(null),
+                payload.path("dockedStationId").asText(null),
+                payload.path("stationId").asText(null)
         );
         String photoUrl = payload.path("photoUrl").asText(null);
         boolean isCompliant = payload.has("parkingCompliance") ?
@@ -160,7 +213,10 @@ public class FleetEventConsumer {
 
         // 1. Update Ride in PostgreSQL
         Optional<Ride> rideOpt = rideRepository.findById(rideId);
-        Ride ride = rideOpt.orElseGet(() -> new Ride(rideId, scooterId, "unknown", Instant.now(), endLat, endLon));
+        Ride ride = rideOpt.orElseGet(() -> new Ride(rideId, scooterId, userId, Instant.now(), endLat, endLon));
+        if (!"unknown".equals(userId) && "unknown".equals(ride.getUserId())) {
+            ride.setUserId(userId);
+        }
         ride.setEndTime(Instant.now());
         ride.setEndLat(endLat);
         ride.setEndLon(endLon);
@@ -172,25 +228,45 @@ public class FleetEventConsumer {
         rideRepository.save(ride);
 
         // 2. Update Scooter in PostgreSQL & Redis
-        Optional<Scooter> scooterOpt = scooterRepository.findById(scooterId);
-        if (scooterOpt.isPresent()) {
-            Scooter scooter = scooterOpt.get();
-            scooter.setCurrentStatus(ScooterStatus.AVAILABLE);
+        ChargingStation dockedStation = dockedStationId != null ? stationRepository.findById(dockedStationId).orElse(null) : null;
+        Scooter scooter = scooterRepository.findById(scooterId)
+                .orElseGet(() -> createDynamicScooter(scooterId, dockedStation, batteryLevel));
+
+        scooter.setCurrentStatus(ScooterStatus.AVAILABLE);
+        if (payload.has("batteryLevel")) {
             scooter.setBatteryLevel(batteryLevel);
-            scooter.setCurrentLat(endLat);
-            scooter.setCurrentLon(endLon);
-
-            if (dockedStationId != null && !dockedStationId.isBlank()) {
-                stationRepository.findById(dockedStationId).ifPresent(scooter::setAssignedStation);
-            }
-
-            scooterRepository.save(scooter);
-
-            // Re-index into Redis stationary geospatial index
-            geoSpatialService.indexScooter(scooter);
-
-            log.info("Ride {} ended for scooter {}. Scooter marked AVAILABLE and re-indexed into Redis GEO at ({}, {}).",
-                    rideId, scooterId, endLat, endLon);
         }
+        scooter.setCurrentLat(endLat);
+        scooter.setCurrentLon(endLon);
+        if (dockedStation != null) {
+            scooter.setAssignedStation(dockedStation);
+        }
+        scooterRepository.save(scooter);
+
+        // Re-index into Redis stationary geospatial index
+        geoSpatialService.indexScooter(scooter);
+
+        log.info("Ride {} ended for scooter {}. Scooter marked AVAILABLE and re-indexed into Redis GEO at ({}, {}).",
+                rideId, scooterId, endLat, endLon);
+    }
+
+    private Scooter createDynamicScooter(String scooterId, ChargingStation station, int batteryLevel) {
+        ChargingStation resolvedStation = station != null ? station : stationRepository.findById("station_a").orElse(null);
+        double lat = resolvedStation != null ? resolvedStation.getLat() : 45.7538;
+        double lon = resolvedStation != null ? resolvedStation.getLon() : 21.2257;
+        log.info("Auto-registering dynamic scooter {} under station {}",
+                scooterId, resolvedStation != null ? resolvedStation.getStationId() : "none");
+        return scooterRepository.save(new Scooter(
+                scooterId, "Ninebot Max G2", batteryLevel, ScooterStatus.AVAILABLE, lat, lon, resolvedStation, null
+        ));
+    }
+
+    private String firstNonBlank(String... candidates) {
+        for (String c : candidates) {
+            if (c != null && !c.isBlank()) {
+                return c;
+            }
+        }
+        return null;
     }
 }

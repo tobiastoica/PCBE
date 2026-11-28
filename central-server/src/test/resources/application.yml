@@ -42,4 +42,8 @@ fleet:
     jwt-expiration-ms: 3600000
   docker:
     host: unix:///var/run/docker.sock
-    station-image: charging-station-service:latest
+    station-image: fleet-charging-station:latest
+    network: fleet-net
+    central-url: http://localhost:8081
+    auto-reconcile: false
+    cleanup-on-shutdown: false

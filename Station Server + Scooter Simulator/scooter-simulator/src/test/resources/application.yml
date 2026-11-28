@@ -1,0 +1,33 @@
+server:
+  port: 0
+
+spring:
+  kafka:
+    bootstrap-servers: localhost:9092
+    listener:
+      auto-startup: false
+    producer:
+      properties:
+        max.block.ms: 50
+
+fleet:
+  central:
+    url: ""
+    api-key: test-key
+  kafka:
+    topics:
+      scooter-telemetry: scooter-telemetry-topic
+      ride-lifecycle: ride-lifecycle-events
+
+simulator:
+  fleet-size: 2
+  tick-interval-ms: 50
+  auto-complete: false
+  station-a:
+    id: station_a
+    lat: 45.7538
+    lon: 21.2257
+  station-b:
+    id: station_b
+    lat: 45.7510
+    lon: 21.2290

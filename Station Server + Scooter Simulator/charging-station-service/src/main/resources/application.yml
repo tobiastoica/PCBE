@@ -1,0 +1,46 @@
+server:
+  port: ${SERVER_PORT:8084}
+
+station:
+  id: ${STATION_ID:station_a}
+  name: ${STATION_NAME:Central Station A}
+  url: ${STATION_URL:http://localhost:${SERVER_PORT:8084}}
+  lat: ${STATION_LAT:45.7538}
+  lon: ${STATION_LON:21.2257}
+
+fleet:
+  central:
+    url: ${CENTRAL_SERVER_URL:}
+    api-key: ${FLEET_API_KEY:fleet-secret-key-2026}
+  kafka:
+    topics:
+      scooter-telemetry: ${KAFKA_TOPIC_TELEMETRY:scooter-telemetry-topic}
+      ride-lifecycle: ${KAFKA_TOPIC_LIFECYCLE:ride-lifecycle-events}
+      station-handover: ${KAFKA_TOPIC_HANDOVER:station-handover-events}
+      admin-transfer: ${KAFKA_TOPIC_ADMIN_TRANSFER:admin-transfer-commands}
+
+spring:
+  application:
+    name: charging-station-service
+  datasource:
+    url: jdbc:sqlite:${SQLITE_DB_PATH:./data/station.db}?journal_mode=WAL&busy_timeout=5000
+    driver-class-name: org.sqlite.JDBC
+  jpa:
+    database-platform: org.hibernate.community.dialect.SQLiteDialect
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+  kafka:
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: ${station.id}-telemetry-group
+      auto-offset-reset: latest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+
+gemini:
+  api-key: ${GEMINI_API_KEY:}
+  mock-enabled: ${MOCK_GEMINI:true}

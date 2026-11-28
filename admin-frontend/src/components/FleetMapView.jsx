@@ -9,8 +9,10 @@ export default function FleetMapView() {
   const markersLayerRef = useRef(null);
 
   const [scooters, setScooters] = useState([]);
+  const [movingScooters, setMovingScooters] = useState([]);
   const [stations, setStations] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [rideStarting, setRideStarting] = useState(false);
   const [radiusMeters, setRadiusMeters] = useState(2500);
   const [filterBattery, setFilterBattery] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
@@ -48,9 +50,11 @@ export default function FleetMapView() {
       window.addEventListener('resize', handleResize);
 
       fetchData();
+      const pollInterval = setInterval(fetchActiveLive, 3000);
 
       return () => {
         clearTimeout(timer);
+        clearInterval(pollInterval);
         window.removeEventListener('resize', handleResize);
       };
     } else {
@@ -60,6 +64,40 @@ export default function FleetMapView() {
       fetchData();
     }
   }, []);
+
+  const fetchActiveLive = async () => {
+    try {
+      const activeRes = await api.get('/api/v1/admin/scooters/active', {
+        headers: { 'X-API-KEY': 'fleet-secret-key-2026' }
+      });
+      const activeList = activeRes.data || [];
+      if (activeList.length === 0) {
+        setMovingScooters([]);
+        return;
+      }
+      const enriched = await Promise.all(
+        activeList.map(async (sc) => {
+          try {
+            const locRes = await api.get(`/api/v1/admin/scooters/${sc.scooterId}/live-location`, {
+              headers: { 'X-API-KEY': 'fleet-secret-key-2026' }
+            });
+            return {
+              ...sc,
+              lat: locRes.data?.lat ?? sc.currentLat,
+              lon: locRes.data?.lon ?? sc.currentLon,
+              batteryLevel: locRes.data?.batteryLevel ?? sc.batteryLevel,
+              speedKmh: locRes.data?.speedKmh ?? 0,
+            };
+          } catch {
+            return { ...sc, lat: sc.currentLat, lon: sc.currentLon, speedKmh: 0 };
+          }
+        })
+      );
+      setMovingScooters(enriched);
+    } catch (e) {
+      console.warn('Active scooter telemetry poll skipped', e.message);
+    }
+  };
 
   const fetchData = async () => {
     setLoading(true);
@@ -85,10 +123,36 @@ export default function FleetMapView() {
       } catch (e) {
         console.warn('Overview fetch error, continuing with scooters');
       }
+
+      await fetchActiveLive();
     } catch (err) {
       console.error('Failed to fetch fleet data', err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleStartSimulatedRide = async (scooter) => {
+    setRideStarting(true);
+    try {
+      const reserveRes = await api.post(`/api/v1/scooters/${scooter.scooterId}/reserve`, {
+        userId: 'usr_ui_demo'
+      });
+      const { rideId, publicStationUrl, stationPort } = reserveRes.data;
+      const stationBaseUrl = publicStationUrl || `http://localhost:${stationPort || scooter.stationPort || 8084}`;
+      if (rideId) {
+        await fetch(`${stationBaseUrl}/api/v1/rides/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rideId })
+        });
+      }
+      setSelectedItem(null);
+      await fetchData();
+    } catch (err) {
+      alert('Could not start ride: ' + (err.response?.data?.message || err.message));
+    } finally {
+      setRideStarting(false);
     }
   };
 
@@ -160,7 +224,42 @@ export default function FleetMapView() {
       });
       marker.addTo(markersLayerRef.current);
     });
-  }, [scooters, stations, searchQuery, filterBattery]);
+
+    // 3. Render Live Moving Scooters
+    movingScooters.forEach((sc) => {
+      if (sc.lat == null || sc.lon == null) return;
+      const movingIcon = L.divIcon({
+        className: 'custom-moving-pin',
+        html: `
+          <div class="relative flex items-center justify-center w-9 h-9 rounded-full bg-amber-400 border-2 border-white shadow-xl text-slate-950 font-bold text-xs cursor-pointer animate-pulse">
+            <span>🛴</span>
+            <span class="absolute -bottom-2 bg-slate-900 border border-amber-400 text-amber-300 text-[9px] px-1 rounded font-mono font-bold">${sc.speedKmh ? Math.round(sc.speedKmh) + 'km/h' : sc.status}</span>
+          </div>
+        `,
+        iconSize: [36, 36],
+        iconAnchor: [18, 18],
+      });
+
+      const marker = L.marker([sc.lat, sc.lon], { icon: movingIcon });
+      marker.on('click', () => {
+        setSelectedItem({
+          type: 'scooter',
+          data: {
+            ...sc,
+            stationId: sc.managingStationId,
+            stationName: sc.managingStationId,
+            stationUrl: sc.managingStationUrl,
+            isMoving: true,
+          },
+        });
+      });
+      marker.bindTooltip(`<b>${sc.model}</b> (${sc.scooterId})<br/>Status: ${sc.status} • Speed: ${sc.speedKmh || 0} km/h`, {
+        direction: 'top',
+        className: 'bg-slate-800 text-white border-slate-700 font-sans text-xs',
+      });
+      marker.addTo(markersLayerRef.current);
+    });
+  }, [scooters, movingScooters, stations, searchQuery, filterBattery]);
 
   return (
     <div className="relative w-full h-[calc(100vh-4rem)] flex flex-col">
@@ -199,6 +298,12 @@ export default function FleetMapView() {
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
             <span className="text-slate-400">Available:</span>
             <span className="text-emerald-400 font-bold text-sm">{scooters.length}</span>
+          </div>
+
+          <div className="flex items-center space-x-1.5 bg-slate-900/80 px-3 py-1.5 rounded-lg border border-slate-700">
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping"></span>
+            <span className="text-slate-400">Moving:</span>
+            <span className="text-amber-400 font-bold text-sm">{movingScooters.length}</span>
           </div>
 
           <div className="flex items-center space-x-1.5 bg-slate-900/80 px-3 py-1.5 rounded-lg border border-slate-700">
@@ -280,6 +385,16 @@ export default function FleetMapView() {
                     {selectedItem.data.lat.toFixed(4)}, {selectedItem.data.lon.toFixed(4)}
                   </span>
                 </div>
+                {!selectedItem.data.isMoving && selectedItem.data.status === 'AVAILABLE' && (
+                  <button
+                    onClick={() => handleStartSimulatedRide(selectedItem.data)}
+                    disabled={rideStarting}
+                    className="w-full mt-2 py-2 px-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold rounded-lg transition flex items-center justify-center space-x-1.5"
+                  >
+                    <Radio className="w-3.5 h-3.5" />
+                    <span>{rideStarting ? 'Starting...' : 'Start Simulated Ride'}</span>
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-2.5 text-xs">

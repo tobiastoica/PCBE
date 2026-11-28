@@ -1,0 +1,40 @@
+server:
+  port: ${SERVER_PORT:8088}
+
+spring:
+  application:
+    name: scooter-simulator
+  kafka:
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: scooter-simulator-lifecycle-group
+      auto-offset-reset: latest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+
+fleet:
+  central:
+    url: ${CENTRAL_SERVER_URL:}
+    api-key: ${FLEET_API_KEY:fleet-secret-key-2026}
+  kafka:
+    topics:
+      scooter-telemetry: ${KAFKA_TOPIC_TELEMETRY:scooter-telemetry-topic}
+      ride-lifecycle: ${KAFKA_TOPIC_LIFECYCLE:ride-lifecycle-events}
+
+simulator:
+  fleet-size: ${FLEET_SIZE:10}
+  tick-interval-ms: ${TICK_INTERVAL_MS:3000}
+  auto-complete: ${SIMULATOR_AUTO_COMPLETE:true}
+  station-a:
+    id: station_a
+    lat: ${SIMULATOR_STATION_A_LAT:45.7538}
+    lon: ${SIMULATOR_STATION_A_LON:21.2257}
+    url: ${SIMULATOR_STATION_A_URL:http://station-a:8084}
+  station-b:
+    id: station_b
+    lat: ${SIMULATOR_STATION_B_LAT:45.7508}
+    lon: ${SIMULATOR_STATION_B_LON:21.2211}
+    url: ${SIMULATOR_STATION_B_URL:http://station-b:8085}
