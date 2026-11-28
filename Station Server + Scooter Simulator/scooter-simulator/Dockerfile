@@ -1,7 +1,15 @@
 FROM eclipse-temurin:21-jre-alpine
+
 WORKDIR /app
-ARG JAR_FILE=target/scooter-simulator-1.0.0-SNAPSHOT.jar
-COPY ${JAR_FILE} app.jar
-ENV SERVER_PORT=8088
-EXPOSE 8088
-ENTRYPOINT ["java", "-jar", "app.jar"]
+
+# Copy packaged application JAR
+COPY target/scooter-simulator-*.jar app.jar
+
+ENV SPRING_KAFKA_BOOTSTRAP_SERVERS=localhost:9092 \
+    SIMULATOR_STATION_A_LAT=45.7538 \
+    SIMULATOR_STATION_A_LON=21.2257 \
+    SIMULATOR_STATION_B_LAT=45.7508 \
+    SIMULATOR_STATION_B_LON=21.2211 \
+    SIMULATOR_TICK_INTERVAL_MS=3000
+
+ENTRYPOINT ["java", "-Djava.security.egd=file:/dev/./urandom", "-jar", "app.jar"]

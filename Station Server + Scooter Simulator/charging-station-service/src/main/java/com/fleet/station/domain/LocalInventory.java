@@ -27,6 +27,12 @@ public class LocalInventory {
     @Column(name = "status", length = 20, nullable = false)
     private InventoryStatus status;
 
+    @Column(name = "current_lat")
+    private Double currentLat;
+
+    @Column(name = "current_lon")
+    private Double currentLon;
+
     @Column(name = "last_updated", nullable = false)
     private Instant lastUpdated;
 }

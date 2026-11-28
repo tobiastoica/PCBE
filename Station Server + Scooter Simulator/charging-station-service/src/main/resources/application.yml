@@ -4,15 +4,20 @@ server:
 station:
   id: ${STATION_ID:station_a}
   name: ${STATION_NAME:Central Station A}
+  url: ${STATION_URL:http://localhost:${SERVER_PORT:8084}}
   lat: ${STATION_LAT:45.7538}
   lon: ${STATION_LON:21.2257}
 
 fleet:
+  central:
+    url: ${CENTRAL_SERVER_URL:}
+    api-key: ${FLEET_API_KEY:fleet-secret-key-2026}
   kafka:
     topics:
       scooter-telemetry: ${KAFKA_TOPIC_TELEMETRY:scooter-telemetry-topic}
       ride-lifecycle: ${KAFKA_TOPIC_LIFECYCLE:ride-lifecycle-events}
       station-handover: ${KAFKA_TOPIC_HANDOVER:station-handover-events}
+      admin-transfer: ${KAFKA_TOPIC_ADMIN_TRANSFER:admin-transfer-commands}
 
 spring:
   application:
