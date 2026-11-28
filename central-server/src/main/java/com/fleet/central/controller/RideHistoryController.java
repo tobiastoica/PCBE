@@ -5,6 +5,7 @@ import com.fleet.central.repository.RideRepository;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -21,12 +22,14 @@ public class RideHistoryController {
     }
 
     @GetMapping("/rides/history")
+    @Transactional(readOnly = true)
     @Operation(summary = "Get global historical ride audit log")
     public ResponseEntity<List<Ride>> getAllRides() {
         return ResponseEntity.ok(rideRepository.findAllByOrderByStartTimeDesc());
     }
 
     @GetMapping("/users/{id}/rides")
+    @Transactional(readOnly = true)
     @Operation(summary = "Get ride history for a specific user")
     public ResponseEntity<List<Ride>> getUserRides(@PathVariable String id) {
         return ResponseEntity.ok(rideRepository.findByUserIdOrderByStartTimeDesc(id));

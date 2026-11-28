@@ -8,18 +8,26 @@ import com.fleet.central.repository.RideRepository;
 import com.fleet.central.repository.ScooterRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.RestClient;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 @Service
 public class FleetCommandService {
 
     private static final Logger log = LoggerFactory.getLogger(FleetCommandService.class);
+    private static final Set<Integer> RESERVED_PORTS = Set.of(8081, 3010, 5432, 6379, 9092, 29092);
 
     private final ScooterRepository scooterRepository;
     private final ChargingStationRepository stationRepository;
@@ -27,6 +35,7 @@ public class FleetCommandService {
     private final GeoSpatialService geoSpatialService;
     private final DockerStationManager dockerStationManager;
     private final FleetEventProducer fleetEventProducer;
+    private final RestClient restClient;
 
     public FleetCommandService(ScooterRepository scooterRepository,
                                ChargingStationRepository stationRepository,
@@ -40,6 +49,11 @@ public class FleetCommandService {
         this.geoSpatialService = geoSpatialService;
         this.dockerStationManager = dockerStationManager;
         this.fleetEventProducer = fleetEventProducer;
+
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(1500);
+        requestFactory.setReadTimeout(3000);
+        this.restClient = RestClient.builder().requestFactory(requestFactory).build();
     }
 
     public FleetOverviewDto getFleetOverview() {
@@ -84,8 +98,8 @@ public class FleetCommandService {
                 String startTime = activeRide.map(r -> r.getStartTime().toString()).orElse(Instant.now().toString());
 
                 String stationId = s.getAssignedStation() != null ? s.getAssignedStation().getStationId() : "station_a";
-                String stationUrl = s.getAssignedStation() != null ?
-                        "http://" + s.getAssignedStation().getStationId() + ":" + s.getAssignedStation().getPort() : "http://localhost:8084";
+                int port = s.getAssignedStation() != null ? s.getAssignedStation().getPort() : 8084;
+                String stationUrl = buildInternalStationUrl(stationId, port);
 
                 activeList.add(new ActiveScooterDto(
                         s.getScooterId(),
@@ -171,6 +185,9 @@ public class FleetCommandService {
         if (stationRepository.existsById(request.getStationId())) {
             throw new IllegalArgumentException("Station ID already exists: " + request.getStationId());
         }
+        if (RESERVED_PORTS.contains(request.getPort()) || stationRepository.existsByPort(request.getPort())) {
+            throw new IllegalArgumentException("Station port is already in use or reserved: " + request.getPort());
+        }
 
         // Spawn container via Docker
         String containerId = dockerStationManager.spawnStationContainer(
@@ -204,16 +221,31 @@ public class FleetCommandService {
     }
 
     /**
+     * Returns all scooters currently assigned to the given station (used for station bootstrap sync).
+     */
+    public List<ScooterNearbyDto> getScootersForStation(String stationId) {
+        ChargingStation station = stationRepository.findById(stationId)
+                .orElseThrow(() -> new IllegalArgumentException("Station not found: " + stationId));
+        return scooterRepository.findByAssignedStation_StationId(station.getStationId())
+                .stream()
+                .map(s -> toScooterNearbyDto(s, 0))
+                .toList();
+    }
+
+    /**
      * Retrieves full details for a scooter including its assigned edge station connection.
      */
     public ScooterNearbyDto getScooterDetails(String scooterId) {
         Scooter scooter = scooterRepository.findById(scooterId)
                 .orElseThrow(() -> new IllegalArgumentException("Scooter not found: " + scooterId));
+        return toScooterNearbyDto(scooter, 0);
+    }
 
+    private ScooterNearbyDto toScooterNearbyDto(Scooter scooter, int distanceMeters) {
         String stationId = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getStationId() : "station_a";
         String stationName = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getName() : "Station";
         int stationPort = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getPort() : 8084;
-        String stationUrl = "http://" + stationId + ":" + stationPort;
+        String stationUrl = buildInternalStationUrl(stationId, stationPort);
 
         return new ScooterNearbyDto(
                 scooter.getScooterId(),
@@ -226,13 +258,13 @@ public class FleetCommandService {
                 stationName,
                 stationUrl,
                 stationPort,
-                0
+                distanceMeters
         );
     }
 
     /**
      * Reserves and locks a scooter for a user for up to 60 minutes.
-     * Updates PostgreSQL status to RESERVED and removes from Redis stationary GEO index.
+     * Forwards the reservation to the managing edge station and updates PostgreSQL + Redis GEO.
      */
     @Transactional
     public ScooterReservationDto reserveScooter(String scooterId, String userId) {
@@ -243,63 +275,110 @@ public class FleetCommandService {
             throw new IllegalStateException("Scooter " + scooterId + " cannot be reserved. Current status: " + scooter.getCurrentStatus());
         }
 
+        String stationId = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getStationId() : "station_a";
+        String stationName = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getName() : "Station";
+        int stationPort = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getPort() : 8084;
+        String stationUrl = buildInternalStationUrl(stationId, stationPort);
+        String publicStationUrl = "http://localhost:" + stationPort;
+
+        String rideId = forwardStationReserve(stationUrl, scooterId, userId);
+
         scooter.setCurrentStatus(ScooterStatus.RESERVED);
         scooterRepository.save(scooter);
 
         // Remove from Redis stationary geospatial index so other riders cannot see or book it
         geoSpatialService.removeScooter(scooterId);
 
-        String stationId = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getStationId() : "station_a";
-        String stationName = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getName() : "Station";
-        int stationPort = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getPort() : 8084;
-        String stationUrl = "http://" + stationId + ":" + stationPort;
-
-        log.info("Scooter {} reserved by user {}. Status: RESERVED, removed from Redis GEO.", scooterId, userId);
+        log.info("Scooter {} reserved by user {} (station={}, rideId={}). Status: RESERVED, removed from Redis GEO.",
+                scooterId, userId, stationId, rideId);
 
         return new ScooterReservationDto(
                 scooterId,
+                rideId,
                 userId,
                 "LOCKED_FOR_USER",
                 3600,
                 stationId,
                 stationName,
                 stationUrl,
+                publicStationUrl,
                 stationPort,
                 "Scooter successfully locked for user. Connect to station edge service to unlock/start ride."
         );
     }
 
     /**
-     * Cancels an active reservation, returning the scooter to AVAILABLE and re-indexing in Redis GEO.
+     * Cancels an active reservation, notifying the edge station and returning the scooter to AVAILABLE inventory.
      */
     @Transactional
     public ScooterReservationDto cancelReservation(String scooterId, String userId) {
         Scooter scooter = scooterRepository.findById(scooterId)
                 .orElseThrow(() -> new IllegalArgumentException("Scooter not found: " + scooterId));
 
+        String stationId = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getStationId() : "station_a";
+        String stationName = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getName() : "Station";
+        int stationPort = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getPort() : 8084;
+        String stationUrl = buildInternalStationUrl(stationId, stationPort);
+        String publicStationUrl = "http://localhost:" + stationPort;
+
         if (scooter.getCurrentStatus() == ScooterStatus.RESERVED) {
+            forwardStationCancel(stationUrl, scooterId, userId);
             scooter.setCurrentStatus(ScooterStatus.AVAILABLE);
             scooterRepository.save(scooter);
             geoSpatialService.indexScooter(scooter);
             log.info("Reservation cancelled for scooter {}. Status returned to AVAILABLE and re-indexed in Redis GEO.", scooterId);
         }
 
-        String stationId = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getStationId() : "station_a";
-        String stationName = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getName() : "Station";
-        int stationPort = scooter.getAssignedStation() != null ? scooter.getAssignedStation().getPort() : 8084;
-        String stationUrl = "http://" + stationId + ":" + stationPort;
-
         return new ScooterReservationDto(
                 scooterId,
+                null,
                 userId,
                 "CANCELLED_AND_UNLOCKED",
                 0,
                 stationId,
                 stationName,
                 stationUrl,
+                publicStationUrl,
                 stationPort,
                 "Reservation cancelled. Scooter returned to available inventory."
         );
+    }
+
+    private String buildInternalStationUrl(String stationId, int port) {
+        String host = stationId.toLowerCase().replaceAll("[^a-z0-9.-]", "-");
+        return "http://" + host + ":" + port;
+    }
+
+    private String forwardStationReserve(String stationUrl, String scooterId, String userId) {
+        try {
+            Map<String, Object> response = restClient.post()
+                    .uri(stationUrl + "/api/v1/rides/reserve")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("scooterId", scooterId, "userId", userId))
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<>() {});
+            if (response != null && response.get("rideId") != null) {
+                return String.valueOf(response.get("rideId"));
+            }
+        } catch (HttpClientErrorException.Conflict conflict) {
+            throw new IllegalStateException("Scooter " + scooterId + " is already reserved or active on station.");
+        } catch (Exception e) {
+            log.warn("Could not reach edge station {} during reserve for {}: {}", stationUrl, scooterId, e.getMessage());
+        }
+        return null;
+    }
+
+    private void forwardStationCancel(String stationUrl, String scooterId, String userId) {
+        try {
+            restClient.post()
+                    .uri(stationUrl + "/api/v1/rides/reserve/cancel")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("scooterId", scooterId, "userId", userId))
+                    .retrieve()
+                    .toBodilessEntity();
+        } catch (Exception e) {
+            log.debug("Edge station cancel forwarding skipped for {} at {}: {}", scooterId, stationUrl, e.getMessage());
+        }
     }
 
     /**
@@ -386,6 +465,7 @@ public class FleetCommandService {
     /**
      * Aggregates comprehensive fleet and trip performance analytics.
      */
+    @Transactional(readOnly = true)
     public FleetPerformanceReportDto getFleetPerformanceReport() {
         List<Scooter> allScooters = scooterRepository.findAll();
         long totalScooters = allScooters.size();

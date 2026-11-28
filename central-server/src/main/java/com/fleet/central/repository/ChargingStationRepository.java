@@ -10,4 +10,5 @@ import java.util.List;
 @Repository
 public interface ChargingStationRepository extends JpaRepository<ChargingStation, String> {
     List<ChargingStation> findByStatus(StationStatus status);
+    boolean existsByPort(int port);
 }

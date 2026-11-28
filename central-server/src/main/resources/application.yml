@@ -44,7 +44,14 @@ fleet:
     jwt-expiration-ms: 86400000 # 24 hours
   docker:
     host: ${DOCKER_HOST_URI:unix:///var/run/docker.sock}
-    station-image: ${STATION_DOCKER_IMAGE:charging-station-service:latest}
+    station-image: ${STATION_DOCKER_IMAGE:fleet-charging-station:latest}
+    network: ${DOCKER_NETWORK_NAME:fleet-net}
+    central-url: ${CENTRAL_INTERNAL_URL:http://central-server:8081}
+    auto-reconcile: ${FLEET_DOCKER_AUTO_RECONCILE:true}
+    cleanup-on-shutdown: ${FLEET_DOCKER_CLEANUP_ON_SHUTDOWN:true}
+  gemini:
+    api-key: ${GEMINI_API_KEY:}
+    mock-enabled: ${GEMINI_MOCK_ENABLED:true}
 
 springdoc:
   api-docs:
