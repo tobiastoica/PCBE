@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.micromobility.domain.model.RideHistoryItem
-import com.example.micromobility.domain.repository.FleetRepository
+import com.example.micromobility.domain.repository.RideHistoryRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,7 +19,7 @@ data class RideHistoryUiState(
 
 class RideHistoryViewModel(
     private val userId: String,
-    private val fleetRepository: FleetRepository
+    private val rideHistoryRepository: RideHistoryRepository
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(RideHistoryUiState())
@@ -32,7 +32,7 @@ class RideHistoryViewModel(
     fun loadHistory() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-            val result = fleetRepository.getUserRideHistory(userId)
+            val result = rideHistoryRepository.getUserRideHistory(userId)
             _uiState.update { current ->
                 result.fold(
                     onSuccess = { list -> current.copy(rides = list, isLoading = false) },
@@ -45,11 +45,11 @@ class RideHistoryViewModel(
     companion object {
         fun provideFactory(
             userId: String,
-            fleetRepository: FleetRepository
+            rideHistoryRepository: RideHistoryRepository
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return RideHistoryViewModel(userId, fleetRepository) as T
+                return RideHistoryViewModel(userId, rideHistoryRepository) as T
             }
         }
     }

@@ -6,10 +6,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -24,7 +21,7 @@ import com.example.micromobility.ui.auth.RegisterScreen
 import com.example.micromobility.ui.history.RideHistoryViewModel
 import com.example.micromobility.ui.home.MainShellScreen
 import com.example.micromobility.ui.map.MapDiscoveryViewModel
-import kotlinx.coroutines.launch
+import com.example.micromobility.ui.ride.ActiveRideViewModel
 
 private object Routes {
     const val LOGIN = "login"
@@ -34,23 +31,17 @@ private object Routes {
 
 @Composable
 fun AppNavGraph(container: AppContainer) {
-    val isSessionLoaded by container.sessionStorage.isLoaded.collectAsStateWithLifecycle()
-    val currentSession by container.sessionStorage.session.collectAsStateWithLifecycle()
-    var isSessionValidated by remember { mutableStateOf(false) }
+    val sessionViewModel: AppSessionViewModel = viewModel(
+        factory = AppSessionViewModel.provideFactory(
+            authSessionStore = container.authSessionStore,
+            authRepository = container.authRepository,
+            edgeRideRepository = container.edgeRideRepository,
+            scooterDiscoveryRepository = container.scooterDiscoveryRepository
+        )
+    )
+    val gateState by sessionViewModel.gateState.collectAsStateWithLifecycle()
 
-    LaunchedEffect(isSessionLoaded) {
-        if (isSessionLoaded && !isSessionValidated) {
-            if (currentSession != null) {
-                val valid = container.authRepository.validateSession()
-                if (!valid) {
-                    container.fleetRepository.clearSessionState()
-                }
-            }
-            isSessionValidated = true
-        }
-    }
-
-    if (!isSessionLoaded || !isSessionValidated) {
+    if (gateState is AuthGateState.Loading) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
         }
@@ -58,21 +49,24 @@ fun AppNavGraph(container: AppContainer) {
     }
 
     val navController = rememberNavController()
-    val scope = rememberCoroutineScope()
     val startDestination = remember {
-        if (currentSession != null) Routes.HOME else Routes.LOGIN
+        if (gateState is AuthGateState.Authenticated) Routes.HOME else Routes.LOGIN
     }
 
-    LaunchedEffect(currentSession) {
+    LaunchedEffect(gateState) {
         val currentRoute = navController.currentBackStackEntry?.destination?.route ?: return@LaunchedEffect
-        if (currentSession != null && currentRoute != Routes.HOME) {
-            navController.navigate(Routes.HOME) {
-                popUpTo(0) { inclusive = true }
+        when (gateState) {
+            is AuthGateState.Authenticated -> if (currentRoute != Routes.HOME) {
+                navController.navigate(Routes.HOME) {
+                    popUpTo(0) { inclusive = true }
+                }
             }
-        } else if (currentSession == null && currentRoute == Routes.HOME) {
-            navController.navigate(Routes.LOGIN) {
-                popUpTo(0) { inclusive = true }
+            AuthGateState.Unauthenticated -> if (currentRoute == Routes.HOME) {
+                navController.navigate(Routes.LOGIN) {
+                    popUpTo(0) { inclusive = true }
+                }
             }
+            AuthGateState.Loading -> Unit
         }
     }
 
@@ -82,7 +76,10 @@ fun AppNavGraph(container: AppContainer) {
     ) {
         composable(Routes.LOGIN) {
             val viewModel: AuthViewModel = viewModel(
-                factory = AuthViewModel.provideFactory(container.authRepository)
+                factory = AuthViewModel.provideFactory(
+                    authRepository = container.authRepository,
+                    isDemoLoginEnabled = container.isDebugBuild
+                )
             )
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
@@ -91,6 +88,7 @@ fun AppNavGraph(container: AppContainer) {
                 onEmailChange = viewModel::onEmailChange,
                 onPasswordChange = viewModel::onPasswordChange,
                 onLoginClick = viewModel::login,
+                isDemoLoginEnabled = viewModel.isDemoLoginEnabled,
                 onDemoLoginClick = viewModel::loginAsDefaultRider,
                 onNavigateToRegister = {
                     viewModel.clearFormErrors()
@@ -120,31 +118,37 @@ fun AppNavGraph(container: AppContainer) {
         }
 
         composable(Routes.HOME) {
-            val session = currentSession
+            val session = (gateState as? AuthGateState.Authenticated)?.session
             if (session != null) {
                 val mapViewModel: MapDiscoveryViewModel = viewModel(
                     factory = MapDiscoveryViewModel.provideFactory(
                         userId = session.userId,
-                        locationTracker = container.locationTracker,
-                        fleetRepository = container.fleetRepository
+                        locationProvider = container.locationProvider,
+                        scooterDiscoveryRepository = container.scooterDiscoveryRepository,
+                        edgeRideRepository = container.edgeRideRepository,
+                        clock = container.clock
+                    )
+                )
+                val activeRideViewModel: ActiveRideViewModel = viewModel(
+                    factory = ActiveRideViewModel.provideFactory(
+                        userId = session.userId,
+                        edgeRideRepository = container.edgeRideRepository,
+                        clock = container.clock
                     )
                 )
                 val rideHistoryViewModel: RideHistoryViewModel = viewModel(
                     factory = RideHistoryViewModel.provideFactory(
                         userId = session.userId,
-                        fleetRepository = container.fleetRepository
+                        rideHistoryRepository = container.rideHistoryRepository
                     )
                 )
                 MainShellScreen(
                     session = session,
                     mapViewModel = mapViewModel,
+                    activeRideViewModel = activeRideViewModel,
                     rideHistoryViewModel = rideHistoryViewModel,
-                    onLogoutClick = {
-                        scope.launch {
-                            container.fleetRepository.clearSessionState()
-                            container.authRepository.logout()
-                        }
-                    }
+                    photoProcessor = container.parkingPhotoProcessor,
+                    onLogoutClick = sessionViewModel::logout
                 )
             }
         }

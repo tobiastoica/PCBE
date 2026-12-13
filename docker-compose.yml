@@ -1,7 +1,6 @@
-version: '3.8'
-
 networks:
   fleet-net:
+    name: fleet-net
     driver: bridge
 
 volumes:
@@ -74,7 +73,20 @@ services:
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
 
   # -------------------------------------------------------------
-  # 4. Central Management Server (Java 21, Spring Boot 3.3)
+  # 4. Station Image Builder (One-Shot Build Step for Central Orchestrator)
+  # -------------------------------------------------------------
+  station-image-builder:
+    build:
+      context: ./Station Server + Scooter Simulator/charging-station-service
+      dockerfile: Dockerfile
+    image: fleet-charging-station:latest
+    container_name: station-image-builder
+    entrypoint: ["sh", "-c", "echo 'Station image fleet-charging-station:latest ready'"]
+    restart: "no"
+
+  # -------------------------------------------------------------
+  # 5. Central Management Server & Station Orchestrator
+  #    Dynamically spawns and manages containers for every saved station
   # -------------------------------------------------------------
   central-server:
     build:
@@ -82,6 +94,7 @@ services:
       dockerfile: Dockerfile
     container_name: central-server
     restart: unless-stopped
+    stop_grace_period: 30s
     networks:
       - fleet-net
     ports:
@@ -96,6 +109,13 @@ services:
       FLEET_SECURITY_API_KEY: fleet-secret-key-2026
       JWT_SECRET: c2VjdXJlX2ZsZWV0X21hbmFnZW1lbnRfc2VjcmV0X2tleV8yMDI2X2Z1bGxfbGVuZ3RoXzUxMmJpdA==
       DOCKER_HOST_URI: unix:///var/run/docker.sock
+      STATION_DOCKER_IMAGE: fleet-charging-station:latest
+      DOCKER_NETWORK_NAME: fleet-net
+      CENTRAL_INTERNAL_URL: http://central-server:8081
+      FLEET_DOCKER_AUTO_RECONCILE: "true"
+      FLEET_DOCKER_CLEANUP_ON_SHUTDOWN: "true"
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MOCK_ENABLED: ${GEMINI_MOCK_ENABLED:-true}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
@@ -105,9 +125,11 @@ services:
         condition: service_healthy
       kafka-broker:
         condition: service_started
+      station-image-builder:
+        condition: service_completed_successfully
 
   # -------------------------------------------------------------
-  # 5. Admin & User Web UI (React + Vite + Leaflet)
+  # 6. Admin & User Web UI (React + Vite + Leaflet)
   # -------------------------------------------------------------
   admin-frontend:
     build:
@@ -122,4 +144,30 @@ services:
     environment:
       VITE_API_BASE_URL: http://localhost:8081
     depends_on:
+      - central-server
+
+  # -------------------------------------------------------------
+  # 7. IoT Fleet Simulator (Virtual Threads Java 21)
+  # -------------------------------------------------------------
+  scooter-simulator:
+    build:
+      context: ./Station Server + Scooter Simulator/scooter-simulator
+      dockerfile: Dockerfile
+    container_name: scooter-simulator
+    restart: unless-stopped
+    networks:
+      - fleet-net
+    environment:
+      SERVER_PORT: 8090
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka-broker:29092
+      CENTRAL_SERVER_URL: http://central-server:8081
+      FLEET_API_KEY: fleet-secret-key-2026
+      SIMULATOR_STATION_A_LAT: 45.7538
+      SIMULATOR_STATION_A_LON: 21.2257
+      SIMULATOR_STATION_B_LAT: 45.7508
+      SIMULATOR_STATION_B_LON: 21.2211
+      SIMULATOR_TICK_INTERVAL_MS: 3000
+      SIMULATOR_AUTO_COMPLETE: "true"
+    depends_on:
+      - kafka-broker
       - central-server

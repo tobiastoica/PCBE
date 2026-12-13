@@ -41,25 +41,6 @@ data class ScooterNearbyDto(
     val distanceMeters: Int?
 )
 
-data class ReservationRequestDto(
-    val userId: String,
-    val scooterId: String
-)
-
-data class ScooterReservationDto(
-    val scooterId: String,
-    val rideId: String? = null,
-    val userId: String?,
-    val reservationStatus: String,
-    val expiresInSeconds: Int,
-    val stationId: String?,
-    val stationName: String?,
-    val stationUrl: String?,
-    val publicStationUrl: String? = null,
-    val stationPort: Int?,
-    val message: String?
-)
-
 data class RideHistoryDto(
     val rideId: String,
     val scooterId: String,

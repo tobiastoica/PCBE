@@ -27,6 +27,12 @@ public class AdminFleetController {
         return ResponseEntity.ok(fleetCommandService.getFleetOverview());
     }
 
+    @GetMapping("/stations/{stationId}/scooters")
+    @Operation(summary = "Get all scooters currently assigned to a specific charging station")
+    public ResponseEntity<List<ScooterNearbyDto>> getStationScooters(@PathVariable String stationId) {
+        return ResponseEntity.ok(fleetCommandService.getScootersForStation(stationId));
+    }
+
     @GetMapping("/scooters/active")
     @Operation(summary = "List all currently active, moving, or rented scooters")
     public ResponseEntity<List<ActiveScooterDto>> getActiveScooters() {

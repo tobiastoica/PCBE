@@ -3,7 +3,7 @@ package com.example.micromobility.ui.auth
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.example.micromobility.core.validation.PasswordValidator
+import com.example.micromobility.domain.policy.AuthFormValidator
 import com.example.micromobility.domain.repository.AuthRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,7 +21,8 @@ data class AuthUiState(
 )
 
 class AuthViewModel(
-    private val authRepository: AuthRepository
+    private val authRepository: AuthRepository,
+    val isDemoLoginEnabled: Boolean = false
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AuthUiState())
@@ -37,12 +38,9 @@ class AuthViewModel(
         val state = _uiState.value
         if (state.isLoading) return
 
-        if (state.email.trim().isEmpty()) {
-            _uiState.update { it.copy(errorMessage = "Please enter your username or email.") }
-            return
-        }
-        if (state.password.isEmpty()) {
-            _uiState.update { it.copy(errorMessage = "Please enter your password.") }
+        val validationError = AuthFormValidator.validateLogin(state.email, state.password)
+        if (validationError != null) {
+            _uiState.update { it.copy(errorMessage = validationError) }
             return
         }
 
@@ -59,7 +57,7 @@ class AuthViewModel(
     }
 
     fun loginAsDefaultRider() {
-        if (_uiState.value.isLoading) return
+        if (!isDemoLoginEnabled || _uiState.value.isLoading) return
         _uiState.update {
             it.copy(
                 email = "rider",
@@ -74,25 +72,14 @@ class AuthViewModel(
         val state = _uiState.value
         if (state.isLoading) return
 
-        if (state.fullName.trim().length < 3) {
-            _uiState.update { it.copy(errorMessage = "Please enter your full name (at least 3 characters).") }
-            return
-        }
-        if (!isValidEmail(state.email)) {
-            _uiState.update { it.copy(errorMessage = "Please enter a valid email address.") }
-            return
-        }
-        if (state.email.trim().length > 64) {
-            _uiState.update { it.copy(errorMessage = "Email must be at most 64 characters.") }
-            return
-        }
-        val passwordError = PasswordValidator.validate(state.password)
-        if (passwordError != null) {
-            _uiState.update { it.copy(errorMessage = passwordError) }
-            return
-        }
-        if (state.password != state.confirmPassword) {
-            _uiState.update { it.copy(errorMessage = "Passwords do not match.") }
+        val validationError = AuthFormValidator.validateRegistration(
+            fullName = state.fullName,
+            email = state.email,
+            password = state.password,
+            confirmPassword = state.confirmPassword
+        )
+        if (validationError != null) {
+            _uiState.update { it.copy(errorMessage = validationError) }
             return
         }
 
@@ -108,18 +95,15 @@ class AuthViewModel(
         }
     }
 
-    private fun isValidEmail(email: String): Boolean {
-        return EMAIL_REGEX.matches(email.trim())
-    }
-
     companion object {
-        private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
-
-        fun provideFactory(authRepository: AuthRepository): ViewModelProvider.Factory =
+        fun provideFactory(
+            authRepository: AuthRepository,
+            isDemoLoginEnabled: Boolean = false
+        ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return AuthViewModel(authRepository) as T
+                    return AuthViewModel(authRepository, isDemoLoginEnabled) as T
                 }
             }
     }

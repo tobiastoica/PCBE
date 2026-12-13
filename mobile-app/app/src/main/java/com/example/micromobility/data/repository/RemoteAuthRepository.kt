@@ -1,51 +1,45 @@
 package com.example.micromobility.data.repository
 
-import com.example.micromobility.core.session.SessionStorage
-import com.example.micromobility.core.validation.PasswordValidator
-import com.example.micromobility.data.remote.CentralApiService
+import com.example.micromobility.data.remote.api.CentralAuthApi
+import com.example.micromobility.data.remote.datasource.safeApiCall
 import com.example.micromobility.data.remote.dto.LoginRequestDto
 import com.example.micromobility.data.remote.dto.RegisterRequestDto
+import com.example.micromobility.domain.common.DomainException
 import com.example.micromobility.domain.model.UserSession
+import com.example.micromobility.domain.policy.PasswordValidator
 import com.example.micromobility.domain.repository.AuthRepository
+import com.example.micromobility.domain.session.AuthSessionStore
 import com.google.gson.JsonSyntaxException
 import java.io.EOFException
 import java.io.IOException
 
 class RemoteAuthRepository(
-    private val api: CentralApiService,
-    private val sessionStorage: SessionStorage
+    private val api: CentralAuthApi,
+    private val authSessionStore: AuthSessionStore
 ) : AuthRepository {
 
     override suspend fun login(email: String, password: String): Result<UserSession> {
-        return try {
-            val username = email.trim().lowercase()
-            val response = api.login(LoginRequestDto(username = username, password = password))
-
-            if (!response.isSuccessful) {
-                val msg = when (response.code()) {
+        val username = email.trim().lowercase()
+        val auth = safeApiCall(
+            networkErrorMessage = "Cannot reach Central Server. Check Docker and network settings.",
+            httpErrorFallback = { code ->
+                when (code) {
                     401, 403 -> "Invalid username/email or password."
-                    else -> "Login failed (HTTP ${response.code()})."
+                    else -> "Login failed (HTTP $code)."
                 }
-                return Result.failure(IllegalArgumentException(msg))
-            }
+            },
+            call = { api.login(LoginRequestDto(username = username, password = password)) }
+        ).getOrElse { return Result.failure(it) }
 
-            val auth = response.body()
-                ?: return Result.failure(IllegalStateException("Empty auth response from server."))
-
-            val userId = fetchUserId(auth.token, auth.username)
-            val session = UserSession(
-                userId = userId,
-                fullName = auth.fullName ?: auth.username,
-                email = auth.username,
-                accessToken = auth.token
-            )
-            sessionStorage.saveSession(session)
-            Result.success(session)
-        } catch (e: IOException) {
-            Result.failure(IllegalStateException("Cannot reach Central Server. Check Docker and network settings.", e))
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
+        val userId = fetchUserId(auth.token, auth.username)
+        val session = UserSession(
+            userId = userId,
+            fullName = auth.fullName ?: auth.username,
+            email = auth.username,
+            accessToken = auth.token
+        )
+        authSessionStore.saveSession(session)
+        return Result.success(session)
     }
 
     override suspend fun register(
@@ -55,47 +49,43 @@ class RemoteAuthRepository(
     ): Result<UserSession> {
         val passwordError = PasswordValidator.validate(password)
         if (passwordError != null) {
-            return Result.failure(IllegalArgumentException(passwordError))
+            return Result.failure(DomainException.ValidationFailed(passwordError))
         }
 
-        return try {
-            val normalizedUsername = email.trim().lowercase()
-            val response = api.register(
-                RegisterRequestDto(
-                    username = normalizedUsername,
-                    password = password,
-                    fullName = fullName.trim()
+        val normalizedUsername = email.trim().lowercase()
+        val auth = safeApiCall(
+            networkErrorMessage = "Cannot reach Central Server. Check Docker and network settings.",
+            httpErrorFallback = { code ->
+                if (code == 409) {
+                    "An account with this email already exists."
+                } else {
+                    "Registration failed (HTTP $code)."
+                }
+            },
+            call = {
+                api.register(
+                    RegisterRequestDto(
+                        username = normalizedUsername,
+                        password = password,
+                        fullName = fullName.trim()
+                    )
                 )
-            )
-
-            if (response.code() == 409) {
-                return Result.failure(IllegalStateException("An account with this email already exists."))
             }
-            if (!response.isSuccessful) {
-                return Result.failure(IllegalStateException("Registration failed (HTTP ${response.code()})."))
-            }
+        ).getOrElse { return Result.failure(it) }
 
-            val auth = response.body()
-                ?: return Result.failure(IllegalStateException("Empty registration response from server."))
-
-            val userId = fetchUserId(auth.token, auth.username)
-            val session = UserSession(
-                userId = userId,
-                fullName = auth.fullName ?: fullName.trim(),
-                email = auth.username,
-                accessToken = auth.token
-            )
-            sessionStorage.saveSession(session)
-            Result.success(session)
-        } catch (e: IOException) {
-            Result.failure(IllegalStateException("Cannot reach Central Server. Check Docker and network settings.", e))
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
+        val userId = fetchUserId(auth.token, auth.username)
+        val session = UserSession(
+            userId = userId,
+            fullName = auth.fullName ?: fullName.trim(),
+            email = auth.username,
+            accessToken = auth.token
+        )
+        authSessionStore.saveSession(session)
+        return Result.success(session)
     }
 
     override suspend fun logout() {
-        sessionStorage.clearSession()
+        authSessionStore.clearSession()
     }
 
     private suspend fun fetchUserId(token: String, fallbackUsername: String): String {
@@ -108,15 +98,15 @@ class RemoteAuthRepository(
     }
 
     override suspend fun validateSession(): Boolean {
-        val current = sessionStorage.session.value ?: return false
+        val current = authSessionStore.session.value ?: return false
         return try {
             val res = api.getCurrentUser("Bearer ${current.accessToken}")
             val me = res.body()
             val valid = res.isSuccessful && !me?.userId.isNullOrBlank()
             if (!valid) {
-                sessionStorage.clearSession()
+                authSessionStore.clearSession()
             } else if (me != null && (me.userId != current.userId || (!me.fullName.isNullOrBlank() && me.fullName != current.fullName))) {
-                sessionStorage.saveSession(
+                authSessionStore.saveSession(
                     current.copy(
                         userId = me.userId,
                         fullName = me.fullName?.takeIf { it.isNotBlank() } ?: current.fullName
@@ -125,10 +115,10 @@ class RemoteAuthRepository(
             }
             valid
         } catch (_: EOFException) {
-            sessionStorage.clearSession()
+            authSessionStore.clearSession()
             false
         } catch (_: JsonSyntaxException) {
-            sessionStorage.clearSession()
+            authSessionStore.clearSession()
             false
         } catch (_: IOException) {
             true

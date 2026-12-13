@@ -3,12 +3,14 @@ package com.fleet.central.dto;
 public class ScooterReservationDto {
 
     private String scooterId;
+    private String rideId;
     private String userId;
     private String reservationStatus;
     private int expiresInSeconds;
     private String stationId;
     private String stationName;
     private String stationUrl;
+    private String publicStationUrl;
     private int stationPort;
     private String message;
 
@@ -17,15 +19,40 @@ public class ScooterReservationDto {
 
     public ScooterReservationDto(String scooterId, String userId, String reservationStatus, int expiresInSeconds,
                                  String stationId, String stationName, String stationUrl, int stationPort, String message) {
+        this(scooterId, null, userId, reservationStatus, expiresInSeconds, stationId, stationName,
+                stationUrl, "http://localhost:" + stationPort, stationPort, message);
+    }
+
+    public ScooterReservationDto(String scooterId, String rideId, String userId, String reservationStatus, int expiresInSeconds,
+                                 String stationId, String stationName, String stationUrl, String publicStationUrl,
+                                 int stationPort, String message) {
         this.scooterId = scooterId;
+        this.rideId = rideId;
         this.userId = userId;
         this.reservationStatus = reservationStatus;
         this.expiresInSeconds = expiresInSeconds;
         this.stationId = stationId;
         this.stationName = stationName;
         this.stationUrl = stationUrl;
+        this.publicStationUrl = publicStationUrl;
         this.stationPort = stationPort;
         this.message = message;
+    }
+
+    public String getRideId() {
+        return rideId;
+    }
+
+    public void setRideId(String rideId) {
+        this.rideId = rideId;
+    }
+
+    public String getPublicStationUrl() {
+        return publicStationUrl;
+    }
+
+    public void setPublicStationUrl(String publicStationUrl) {
+        this.publicStationUrl = publicStationUrl;
     }
 
     public String getScooterId() {

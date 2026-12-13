@@ -52,10 +52,12 @@ public class GeoSpatialService {
             meta.put("lon", String.valueOf(scooter.getCurrentLon()));
 
             if (scooter.getAssignedStation() != null) {
-                meta.put("stationId", scooter.getAssignedStation().getStationId());
+                String stId = scooter.getAssignedStation().getStationId();
+                String host = stId.toLowerCase().replaceAll("[^a-z0-9.-]", "-");
+                meta.put("stationId", stId);
                 meta.put("stationName", scooter.getAssignedStation().getName());
                 meta.put("stationPort", String.valueOf(scooter.getAssignedStation().getPort()));
-                meta.put("stationUrl", "http://" + scooter.getAssignedStation().getStationId() + ":" + scooter.getAssignedStation().getPort());
+                meta.put("stationUrl", "http://" + host + ":" + scooter.getAssignedStation().getPort());
             }
 
             redisTemplate.opsForHash().putAll(metaKey, meta);

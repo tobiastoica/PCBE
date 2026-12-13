@@ -14,7 +14,7 @@ export default function StationManagementView() {
     lat: 45.755,
     lon: 21.23,
     capacity: 20,
-    port: 8086,
+    port: 8088,
   });
   const [spawnLoading, setSpawnLoading] = useState(false);
   const [spawnResult, setSpawnResult] = useState(null);
@@ -42,6 +42,8 @@ export default function StationManagementView() {
       });
       if (res.data && res.data.stations) {
         setStations(res.data.stations);
+        const maxPort = res.data.stations.reduce((max, s) => Math.max(max, s.port || 8084), 8087);
+        setSpawnForm((prev) => ({ ...prev, port: maxPort + 1 }));
       }
     } catch (err) {
       console.error('Failed to load stations', err);

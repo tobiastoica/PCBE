@@ -56,6 +56,7 @@ fun LoginScreen(
     onEmailChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
     onLoginClick: () -> Unit,
+    isDemoLoginEnabled: Boolean = false,
     onDemoLoginClick: () -> Unit,
     onNavigateToRegister: () -> Unit
 ) {
@@ -193,19 +194,21 @@ fun LoginScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        OutlinedButton(
-            onClick = {
-                focusManager.clearFocus()
-                onDemoLoginClick()
-            },
-            enabled = !uiState.isLoading,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-                .testTag("login_demo_button")
-        ) {
-            Text("Quick Sign In (rider)")
+        if (isDemoLoginEnabled) {
+            OutlinedButton(
+                onClick = {
+                    focusManager.clearFocus()
+                    onDemoLoginClick()
+                },
+                enabled = !uiState.isLoading,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("login_demo_button")
+            ) {
+                Text("Quick Sign In (rider)")
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))

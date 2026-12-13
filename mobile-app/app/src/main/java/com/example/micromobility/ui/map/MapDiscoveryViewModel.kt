@@ -3,24 +3,46 @@ package com.example.micromobility.ui.map
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.example.micromobility.core.location.LocationTracker
-import com.example.micromobility.core.location.UserLocationState
-import com.example.micromobility.domain.model.ActiveConnectionTarget
+import com.example.micromobility.domain.common.Clock
+import com.example.micromobility.domain.common.SystemClock
+import com.example.micromobility.domain.location.LocationDefaults
+import com.example.micromobility.domain.location.LocationProvider
+import com.example.micromobility.domain.location.UserLocationState
 import com.example.micromobility.domain.model.Scooter
 import com.example.micromobility.domain.model.ScooterReservation
-import com.example.micromobility.domain.repository.FleetRepository
+import com.example.micromobility.domain.repository.EdgeRideRepository
+import com.example.micromobility.domain.repository.ScooterDiscoveryRepository
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+private data class DiscoveryMapState(
+    val userLocation: UserLocationState,
+    val searchRadiusMeters: Int,
+    val selectedScooterId: String?,
+    val nearbyScooters: List<Scooter>
+)
+
+private data class ReservationBannerState(
+    val activeReservation: ScooterReservation?,
+    val remainingReservationSeconds: Int,
+    val isLoading: Boolean,
+    val snackbarMessage: String?
+)
+
 data class MapDiscoveryUiState(
-    val userLocation: UserLocationState = LocationTracker.defaultCityLocation(),
+    val userLocation: UserLocationState = LocationDefaults.defaultCityLocation(),
     val searchRadiusMeters: Int = 750,
     val nearbyScooters: List<Scooter> = emptyList(),
-    val allScooters: List<Scooter> = emptyList(),
     val selectedScooterId: String? = null,
-    val activeConnection: ActiveConnectionTarget = ActiveConnectionTarget.CentralServer(8081),
     val activeReservation: ScooterReservation? = null,
     val remainingReservationSeconds: Int = 0,
     val isLoading: Boolean = false,
@@ -28,63 +50,60 @@ data class MapDiscoveryUiState(
 ) {
     val selectedScooter: Scooter?
         get() = nearbyScooters.find { it.scooterId == selectedScooterId }
-            ?: allScooters.find { it.scooterId == selectedScooterId }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class MapDiscoveryViewModel(
     private val userId: String,
-    private val locationTracker: LocationTracker,
-    private val fleetRepository: FleetRepository
+    private val locationProvider: LocationProvider,
+    private val scooterDiscoveryRepository: ScooterDiscoveryRepository,
+    private val edgeRideRepository: EdgeRideRepository,
+    private val clock: Clock = SystemClock
 ) : ViewModel() {
 
-    private val _userLocation = MutableStateFlow(LocationTracker.defaultCityLocation())
+    private val _userLocation = MutableStateFlow(LocationDefaults.defaultCityLocation())
     private val _radiusMeters = MutableStateFlow(750)
     private val _selectedScooterId = MutableStateFlow<String?>(null)
     private val _remainingSeconds = MutableStateFlow(0)
     private val _isLoading = MutableStateFlow(false)
     private val _snackbarMessage = MutableStateFlow<String?>(null)
 
-    private var timerJob: Job? = null
-
-    val uiState: StateFlow<MapDiscoveryUiState> = combine(
+    private val discoveryMapFlow = combine(
         _userLocation,
         _radiusMeters,
         _selectedScooterId,
-        fleetRepository.allScooters,
-        fleetRepository.activeConnection,
-        fleetRepository.activeReservation,
-        _remainingSeconds,
-        _isLoading,
-        _snackbarMessage
-    ) { values ->
-        val loc = values[0] as UserLocationState
-        val radius = values[1] as Int
-        val selectedId = values[2] as String?
-        @Suppress("UNCHECKED_CAST")
-        val scooters = values[3] as List<Scooter>
-        val conn = values[4] as ActiveConnectionTarget
-        val reservation = values[5] as ScooterReservation?
-        val remaining = values[6] as Int
-        val loading = values[7] as Boolean
-        val snackbar = values[8] as String?
-
+        scooterDiscoveryRepository.nearbyScooters
+    ) { loc, radius, selectedId, scooters ->
         val effectiveSelectedId = if (selectedId != null && scooters.any { it.scooterId == selectedId }) {
             selectedId
         } else {
             scooters.firstOrNull()?.scooterId
         }
+        DiscoveryMapState(loc, radius, effectiveSelectedId, scooters)
+    }
 
+    private val reservationFlow = combine(
+        edgeRideRepository.activeReservation,
+        _remainingSeconds,
+        _isLoading,
+        _snackbarMessage
+    ) { reservation, remainingSec, loading, snackbar ->
+        ReservationBannerState(reservation, remainingSec, loading, snackbar)
+    }
+
+    val uiState: StateFlow<MapDiscoveryUiState> = combine(
+        discoveryMapFlow,
+        reservationFlow
+    ) { discovery, resState ->
         MapDiscoveryUiState(
-            userLocation = loc,
-            searchRadiusMeters = radius,
-            nearbyScooters = scooters,
-            allScooters = scooters,
-            selectedScooterId = effectiveSelectedId,
-            activeConnection = conn,
-            activeReservation = reservation,
-            remainingReservationSeconds = remaining,
-            isLoading = loading,
-            snackbarMessage = snackbar
+            userLocation = discovery.userLocation,
+            searchRadiusMeters = discovery.searchRadiusMeters,
+            nearbyScooters = discovery.nearbyScooters,
+            selectedScooterId = discovery.selectedScooterId,
+            activeReservation = resState.activeReservation,
+            remainingReservationSeconds = resState.remainingReservationSeconds,
+            isLoading = resState.isLoading,
+            snackbarMessage = resState.snackbarMessage
         )
     }.stateIn(
         scope = viewModelScope,
@@ -92,32 +111,77 @@ class MapDiscoveryViewModel(
         initialValue = MapDiscoveryUiState()
     )
 
+    private val initialSyncJob: Job
+
     init {
         viewModelScope.launch {
-            fleetRepository.syncActiveReservation(userId)
-            val active = fleetRepository.activeReservation.value
-            if (active != null) {
-                if (timerJob?.isActive != true) {
-                    startCountdown(active.expiresAtEpochMillis)
+            edgeRideRepository.activeRide.collect { ride ->
+                if (ride != null) {
+                    _remainingSeconds.value = 0
+                    scooterDiscoveryRepository.removeScooterOptimistically(ride.scooterId)
                 }
-            } else {
-                timerJob?.cancel()
-                _remainingSeconds.value = 0
             }
         }
-        refreshUserLocation()
+
+        viewModelScope.launch {
+            combine(
+                edgeRideRepository.activeReservation,
+                edgeRideRepository.activeRide
+            ) { reservation, ride ->
+                if (ride == null) reservation else null
+            }
+                .distinctUntilChangedBy { res ->
+                    res?.let { "${it.scooterId}_${it.expiresAtEpochMillis}" }
+                }
+                .collectLatest { reservation ->
+                    if (reservation == null) {
+                        _remainingSeconds.value = 0
+                        return@collectLatest
+                    }
+                    while (true) {
+                        val leftSec = ((reservation.expiresAtEpochMillis - clock.nowEpochMillis()) / 1000L)
+                            .toInt()
+                            .coerceAtLeast(0)
+                        _remainingSeconds.value = leftSec
+                        if (leftSec == 0) {
+                            cancelActiveReservation()
+                            break
+                        }
+                        delay(1000L)
+                    }
+                }
+        }
+
+        initialSyncJob = viewModelScope.launch {
+            edgeRideRepository.syncActiveSession(userId)
+            loadLocationAndFleetIfIdle()
+        }
     }
 
     fun refreshUserLocation() {
         viewModelScope.launch {
-            val loc = locationTracker.fetchCurrentLocation()
-            _userLocation.value = loc
+            initialSyncJob.join()
+            loadLocationAndFleetIfIdle()
+        }
+    }
+
+    private suspend fun loadLocationAndFleetIfIdle() {
+        val loc = locationProvider.fetchCurrentLocation()
+        _userLocation.value = loc
+        if (edgeRideRepository.activeRide.value == null &&
+            edgeRideRepository.activeReservation.value == null
+        ) {
             fetchFleetFromServer(loc.lat, loc.lon, _radiusMeters.value)
         }
     }
 
     fun setSearchRadius(radiusMeters: Int) {
         _radiusMeters.value = radiusMeters
+        if (edgeRideRepository.activeRide.value != null ||
+            edgeRideRepository.activeReservation.value != null
+        ) {
+            return
+        }
         val loc = _userLocation.value
         viewModelScope.launch {
             fetchFleetFromServer(loc.lat, loc.lon, radiusMeters)
@@ -134,12 +198,13 @@ class MapDiscoveryViewModel(
 
         viewModelScope.launch {
             _isLoading.value = true
-            val result = fleetRepository.reserveScooter(scooter.scooterId, userId)
+            val result = edgeRideRepository.reserveScooter(scooter, userId)
             _isLoading.value = false
 
             result.onSuccess { reservation ->
-                startCountdown(reservation.expiresAtEpochMillis)
-                _snackbarMessage.value = "Reserved ${reservation.scooterId} (${reservation.stationName})."
+                scooterDiscoveryRepository.removeScooterOptimistically(scooter.scooterId)
+                _snackbarMessage.value =
+                    "Reserved ${reservation.scooterId} on ${reservation.stationName} (:${reservation.stationPort})."
             }.onFailure { err ->
                 _snackbarMessage.value = err.message ?: "Reservation failed."
                 val loc = _userLocation.value
@@ -149,55 +214,43 @@ class MapDiscoveryViewModel(
     }
 
     fun cancelActiveReservation() {
-        val reservation = uiState.value.activeReservation ?: return
+        val reservation = uiState.value.activeReservation
+            ?: edgeRideRepository.activeReservation.value
+            ?: return
         if (_isLoading.value) return
 
         viewModelScope.launch {
             _isLoading.value = true
-            val result = fleetRepository.cancelReservation(reservation.scooterId, userId)
-            _isLoading.value = false
-
-            result.onSuccess {
-                timerJob?.cancel()
-                _remainingSeconds.value = 0
+            val result = edgeRideRepository.cancelReservation(reservation, userId)
+            if (result.isSuccess) {
                 _snackbarMessage.value = "Reservation cancelled. Back on Central Server :8081."
+                scooterDiscoveryRepository.waitForScooterAvailable(reservation.scooterId)
                 val loc = _userLocation.value
-                fetchFleetFromServer(loc.lat, loc.lon, _radiusMeters.value)
-            }.onFailure { err ->
-                _snackbarMessage.value = err.message ?: "Failed to cancel reservation."
+                scooterDiscoveryRepository.refreshNearbyScooters(loc.lat, loc.lon, _radiusMeters.value)
+                    .exceptionOrNull()?.let { _snackbarMessage.value = it.message }
+            } else {
+                _snackbarMessage.value = result.exceptionOrNull()?.message ?: "Failed to cancel reservation."
             }
+            _isLoading.value = false
         }
     }
 
-    fun onStartRideRequested() {
-        val reservation = uiState.value.activeReservation
-        val selected = uiState.value.selectedScooter
-        val targetUrl = reservation?.stationUrl ?: selected?.stationUrl
-        _snackbarMessage.value = if (targetUrl != null) {
-            "Edge Station ride start (${targetUrl}api/v1/rides/start) is not connected yet."
-        } else {
-            "Select or reserve a scooter first."
-        }
-    }
-
-    private fun startCountdown(expiresAtMillis: Long) {
-        timerJob?.cancel()
-        timerJob = viewModelScope.launch {
-            while (true) {
-                val leftSec = ((expiresAtMillis - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0)
-                _remainingSeconds.value = leftSec
-                if (leftSec == 0) {
-                    cancelActiveReservation()
-                    break
-                }
-                delay(1000L)
+    fun refreshAfterRide(scooterId: String?) {
+        val loc = _userLocation.value
+        viewModelScope.launch {
+            _isLoading.value = true
+            if (!scooterId.isNullOrBlank()) {
+                scooterDiscoveryRepository.waitForScooterAvailable(scooterId)
             }
+            val result = scooterDiscoveryRepository.refreshNearbyScooters(loc.lat, loc.lon, _radiusMeters.value)
+            _isLoading.value = false
+            result.exceptionOrNull()?.let { _snackbarMessage.value = it.message }
         }
     }
 
     private suspend fun fetchFleetFromServer(lat: Double, lon: Double, radiusMeters: Int) {
         _isLoading.value = true
-        val nearbyResult = fleetRepository.refreshNearbyScooters(lat, lon, radiusMeters)
+        val nearbyResult = scooterDiscoveryRepository.refreshNearbyScooters(lat, lon, radiusMeters)
         _isLoading.value = false
 
         nearbyResult.exceptionOrNull()?.let { error ->
@@ -212,12 +265,20 @@ class MapDiscoveryViewModel(
     companion object {
         fun provideFactory(
             userId: String,
-            locationTracker: LocationTracker,
-            fleetRepository: FleetRepository
+            locationProvider: LocationProvider,
+            scooterDiscoveryRepository: ScooterDiscoveryRepository,
+            edgeRideRepository: EdgeRideRepository,
+            clock: Clock = SystemClock
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return MapDiscoveryViewModel(userId, locationTracker, fleetRepository) as T
+                return MapDiscoveryViewModel(
+                    userId = userId,
+                    locationProvider = locationProvider,
+                    scooterDiscoveryRepository = scooterDiscoveryRepository,
+                    edgeRideRepository = edgeRideRepository,
+                    clock = clock
+                ) as T
             }
         }
     }

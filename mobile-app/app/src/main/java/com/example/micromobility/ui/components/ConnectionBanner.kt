@@ -45,6 +45,7 @@ fun ConnectionBanner(
     activeConnection: ActiveConnectionTarget,
     locationLabel: String,
     isRealGpsFix: Boolean,
+    edgeSubtitle: String? = null,
     onRefreshLocation: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -140,7 +141,7 @@ fun ConnectionBanner(
                             is ActiveConnectionTarget.CentralServer ->
                                 "$locationLabel • Central API"
                             is ActiveConnectionTarget.EdgeStationNode ->
-                                "Exclusive link with ${activeConnection.stationName}"
+                                edgeSubtitle ?: "Exclusive link with ${activeConnection.stationName}"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
